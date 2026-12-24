@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "5.0.0"
+APP_VERSION = "6.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -93,6 +93,9 @@ def db():
           run_id TEXT, job_name TEXT, step_name TEXT, workflow TEXT,
           duration_s INTEGER, conclusion TEXT, ts INTEGER,
           PRIMARY KEY(run_id, job_name, step_name));
+        CREATE TABLE IF NOT EXISTS recon(
+          run_id TEXT, job_name TEXT, gh_min REAL, local_min REAL,
+          diff_min REAL, ts INTEGER, PRIMARY KEY(run_id, job_name));
         CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
         CREATE INDEX IF NOT EXISTS idx_jobs_start ON jobs(start);""")
         # Migrate pre-v2 databases in place.
@@ -838,6 +841,10 @@ def analytics(c, running):
                                            if j["start"] >= now - 30 * 86400)
                                        * COST_PER_MIN, 2)},
         "outliers": duration_outliers(rows),
+        "recon": (lambda r: {"n": r[0], "avg_abs_diff_min": r[1],
+                             "max_abs_diff_min": r[2]} if r else None)(
+            c.execute("SELECT COUNT(*), ROUND(AVG(ABS(diff_min)),2), "
+                      "ROUND(MAX(ABS(diff_min)),2) FROM recon").fetchone()),
         "steps_coverage": c.execute(
             "SELECT COUNT(DISTINCT run_id) FROM steps").fetchone()[0],
         "slowest_steps": [dict(r) for r in c.execute(
@@ -1082,6 +1089,13 @@ def queue_eta_min(live, a):
     return round(remaining + len(queued_here) * (a.get("median_min") or 0), 1)
 
 
+def recon_diff(gh_min, local_min):
+    """Signed GitHub-minus-local duration difference, minutes."""
+    if gh_min is None or local_min is None:
+        return None
+    return round(gh_min - local_min, 2)
+
+
 def backfill_steps(c, limit=5):
     """Wave 5: fill step history for recent completed runs from the
     GitHub jobs API, bounded per call so a page load never storms it.
@@ -1090,12 +1104,12 @@ def backfill_steps(c, limit=5):
     if not token:
         return 0
     rows = c.execute(
-        "SELECT run_id, repository, workflow FROM jobs "
+        "SELECT run_id, repository, workflow, duration_min FROM jobs "
         "WHERE result IN ('Succeeded','Failed') AND run_id != '' "
         "AND run_id NOT IN (SELECT DISTINCT run_id FROM steps) "
         "GROUP BY run_id ORDER BY MAX(start) DESC LIMIT ?", (limit,)).fetchall()
     done = 0
-    for run_id, repo, workflow in rows:
+    for run_id, repo, workflow, local_min in rows:
         if not repo or "/" not in repo:
             continue
         try:
@@ -1103,6 +1117,13 @@ def backfill_steps(c, limit=5):
         except Exception:
             continue
         for job in res.get("jobs", []):
+            gh_s = _step_seconds(job)
+            if gh_s is not None:
+                gh_min = round(gh_s / 60, 2)
+                c.execute("INSERT OR REPLACE INTO recon VALUES(?,?,?,?,?,?)",
+                          (str(run_id), job.get("name") or "", gh_min,
+                           local_min, recon_diff(gh_min, local_min),
+                           int(time.time())))
             for st in job.get("steps", []):
                 dur = _step_seconds(st)
                 if dur is None:
