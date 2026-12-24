@@ -292,5 +292,17 @@ window.I18N=window.I18N||{};window.I18N.en={
  "failcat_test": "Tests",
  "failcat_build": "Build/compile",
  "failcat_dependency": "Dependency fetch",
- "failcat_unknown": "Unknown"
+ "failcat_unknown": "Unknown",
+ "k267": "Runner fleet",
+ "k268": "Slowest steps (observed)",
+ "k269": "avg ",
+ "k270": "s · max ",
+ "k271": "s · n=",
+ "k272": "Disk forecast: ",
+ "k273": " GiB/day · full in ~",
+ "k274": " days",
+ "k275": "Duration outliers: ",
+ "k276": " min vs median ",
+ "k277": "runner update available: ",
+ "alert_runner_outdated": "🟠 Runner update available: {v}"
 };

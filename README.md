@@ -87,6 +87,18 @@ Numbers are only useful if they are true, so v2 fixes the quiet lies:
   PWA manifest; optional token auth for export/metrics/backup
   (`RUNNER_AUTH_TOKEN_FILE`).
 
+## Wave 4
+
+Runner **fleet view** (every runner in the checked repos), **runner update
+check** against the latest actions/runner release, **slowest steps**
+history (observed step durations persisted), **disk-full forecast** from
+the sample trend, **duration outliers** (MAD-based), CSP header,
+`/api/openapi.json` and `/api/selftest`.
+
+Future work is planned as 40 scoped, quality-gated waves in
+[`WAVES.md`](WAVES.md) — capability and accuracy per wave, never
+lines-of-code padding.
+
 ## How it works
 
 ```

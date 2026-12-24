@@ -243,5 +243,32 @@ class TestWave3(unittest.TestCase):
         self.assertIsNone(app._step_seconds({}))
 
 
+class TestWave4(unittest.TestCase):
+    def test_version_tuple(self):
+        self.assertGreater(app.version_tuple("2.340.0"), app.version_tuple("2.339.1"))
+        self.assertEqual(app.version_tuple(""), (0,))
+
+    def test_disk_forecast(self):
+        samples = [{"ts": 1000000 + i * 3600, "disk_used": 10**10 + i * 10**8}
+                   for i in range(30)]
+        f = app.disk_forecast(samples, 2 * 10**10)
+        self.assertIsNotNone(f["days_until_full"])
+        self.assertGreater(f["bytes_per_day"], 0)
+        flat = [{"ts": 1000000 + i * 3600, "disk_used": 10**10} for i in range(30)]
+        self.assertIsNone(app.disk_forecast(flat, 2 * 10**10)["days_until_full"])
+        self.assertIsNone(app.disk_forecast(samples[:3], 2 * 10**10))
+
+    def test_duration_outliers(self):
+        rows = [{"workflow": "CI", "job": "build", "result": "Succeeded",
+                 "duration_min": 5, "start": i, "run_id": str(i),
+                 "repository": "o/r", "pr_number": None} for i in range(10)]
+        rows.append({"workflow": "CI", "job": "build", "result": "Succeeded",
+                     "duration_min": 60, "start": 99, "run_id": "99",
+                     "repository": "o/r", "pr_number": 7})
+        out = app.duration_outliers(rows)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["duration_min"], 60)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "3.1.0"
+APP_VERSION = "4.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -89,6 +89,10 @@ def db():
           tx_rate INTEGER, rx_total INTEGER DEFAULT 0,
           tx_total INTEGER DEFAULT 0, disk_used INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS steps(
+          run_id TEXT, job_name TEXT, step_name TEXT, workflow TEXT,
+          duration_s INTEGER, conclusion TEXT, ts INTEGER,
+          PRIMARY KEY(run_id, job_name, step_name));
         CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
         CREATE INDEX IF NOT EXISTS idx_jobs_start ON jobs(start);""")
         # Migrate pre-v2 databases in place.
@@ -833,6 +837,12 @@ def analytics(c, running):
                  "last_30d_usd": round(sum(j["duration_min"] for j in rows
                                            if j["start"] >= now - 30 * 86400)
                                        * COST_PER_MIN, 2)},
+        "outliers": duration_outliers(rows),
+        "slowest_steps": [dict(r) for r in c.execute(
+            "SELECT step_name, workflow, COUNT(*) n, "
+            "ROUND(AVG(duration_s)) avg_s, MAX(duration_s) max_s "
+            "FROM steps WHERE duration_s IS NOT NULL "
+            "GROUP BY step_name, workflow ORDER BY avg_s DESC LIMIT 8")],
         "busy_pct_7d": round(min(100.0, 100 * union_busy_minutes(
             [j for j in rows if j["start"] >= now - 7 * 86400])
             / (7 * 24 * 60)), 1),
@@ -1007,6 +1017,54 @@ def filter_queue(queued, me, running):
     return kept, stale
 
 
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3]) or (0,)
+
+
+def disk_forecast(samples, disk_total):
+    """Linear trend of disk_used -> days until full. None when the trend
+    is flat/falling or there is not enough span to trust it."""
+    pts = [(r["ts"], r["disk_used"]) for r in samples if r.get("disk_used")]
+    if len(pts) < 10 or pts[-1][0] - pts[0][0] < 3600:
+        return None
+    n = len(pts)
+    mx = sum(x for x, _ in pts) / n
+    my = sum(y for _, y in pts) / n
+    den = sum((x - mx) ** 2 for x, _ in pts)
+    if not den:
+        return None
+    slope = sum((x - mx) * (y - my) for x, y in pts) / den  # bytes/sec
+    if slope <= 0:
+        return {"bytes_per_day": int(slope * 86400), "days_until_full": None}
+    remaining = max(0, disk_total - pts[-1][1])
+    return {"bytes_per_day": int(slope * 86400),
+            "days_until_full": round(remaining / (slope * 86400), 1)}
+
+
+def duration_outliers(rows, limit=5):
+    """Recent jobs far above their workflow median (MAD-based)."""
+    by_wf = {}
+    for j in rows:
+        if j["result"] in ("Succeeded", "Failed"):
+            by_wf.setdefault(j["workflow"], []).append(j)
+    out = []
+    for wf, jobs in by_wf.items():
+        if len(jobs) < 8:
+            continue
+        durs = [j["duration_min"] for j in jobs]
+        med = percentile(durs, 50)
+        mad = percentile([abs(d - med) for d in durs], 50) or 0.5
+        for j in jobs[-30:]:
+            if j["duration_min"] > med + 4 * mad and j["duration_min"] > 2 * med:
+                out.append({"workflow": wf, "job": j["job"],
+                            "start": j["start"],
+                            "duration_min": j["duration_min"],
+                            "median_min": med, "run_id": j["run_id"],
+                            "repository": j["repository"],
+                            "pr_number": j.get("pr_number")})
+    return sorted(out, key=lambda x: -x["start"])[:limit]
+
+
 def queue_eta_min(live, a):
     """Minutes until a newly queued job for this runner would start:
     remaining time of the current job + median time of jobs already
@@ -1029,6 +1087,7 @@ def github_live(running, extra_repos=None):
     out = {"state": "busy" if running else "idle", "source": "local",
            "queued": [], "current": None, "checked_at": int(now),
            "error": None, "runner": None, "rate_limit": None,
+           "fleet": [], "runner_update": None,
            "queue_for_runner": None}
     try:
         token = read(TOKEN_FILE).strip()
@@ -1068,8 +1127,14 @@ def github_live(running, extra_repos=None):
     [t.join(4.5) for t in ths]
 
     me, runner_labels = None, None
+    fleet = {}
     for repo in repos:
         for r in res.get(f"runners:{repo}", {}).get("runners", []):
+            fleet[(repo, r.get("name"))] = {
+                "name": r.get("name"), "repo": repo, "os": r.get("os"),
+                "status": r.get("status"), "busy": r.get("busy"),
+                "labels": [lb.get("name") for lb in r.get("labels", [])],
+                "is_this": r.get("name") == effective_runner_name()}
             if r.get("name") == effective_runner_name():
                 me = r
                 runner_labels = [lb.get("name") for lb in r.get("labels", [])]
@@ -1159,6 +1224,18 @@ def github_live(running, extra_repos=None):
     if errors and out["source"] == "github":
         out["error"] = "partial:" + errors[0]
     out["runner_name"] = effective_runner_name()
+    out["fleet"] = sorted(fleet.values(),
+                          key=lambda r: (not r["is_this"], r["name"] or ""))
+    try:
+        rel = _gh("/repos/actions/runner/releases/latest", token)
+        latest = (rel.get("tag_name") or "").lstrip("v")
+        cur, _agent = runner_identity()
+        out["runner_update"] = {
+            "current": cur, "latest": latest,
+            "outdated": bool(cur and latest and
+                             version_tuple(latest) > version_tuple(cur))}
+    except Exception:
+        out["runner_update"] = None
     out["clock_skew_s"] = _rate.get("skew_s")
     out["repos_checked"] = repos
     if _rate.get("remaining") is not None:
@@ -1213,6 +1290,9 @@ def health_and_alerts(m, live, a):
         add("warning", "failure_spike", ins["fail_24h"], 8)
     # GitHub saying online/busy proves the listener is up even if /proc
     # visibility hides it from this user — only alert on local evidence.
+    upd = live.get("runner_update") or {}
+    if upd.get("outdated"):
+        add("warning", "runner_outdated", upd.get("latest"), 3)
     if live["source"] != "github" and \
             not any(p["name"] == "listener" for p in m["runner_processes"]):
         add("critical", "listener_down", None, 40)
@@ -1282,7 +1362,11 @@ class H(BaseHTTPRequestHandler):
         headers = {"Content-Type": ctype, "Cache-Control": cache,
                    "X-Content-Type-Options": "nosniff",
                    "Referrer-Policy": "no-referrer",
-                   "X-Frame-Options": "SAMEORIGIN"}
+                   "X-Frame-Options": "SAMEORIGIN",
+                   "Content-Security-Policy":
+                       "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                       "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                       "connect-src 'self'; frame-ancestors 'self'"}
         if etag:
             headers["ETag"] = etag
         if "gzip" in (self.headers.get("Accept-Encoding") or "") and len(body) > 1024:
@@ -1340,6 +1424,21 @@ class H(BaseHTTPRequestHandler):
                     "WHERE start > ? LIMIT 6", (time.time() - 14 * 86400,))]
                 live = github_live(running, extra)
                 live["queue_eta_min"] = queue_eta_min(live, a)
+                cur = live.get("current") or {}
+                for st in cur.get("steps_list") or []:
+                    if st.get("status") == "completed" and st.get("duration_s") is not None:
+                        c.execute(
+                            "INSERT OR REPLACE INTO steps VALUES(?,?,?,?,?,?,?)",
+                            (str(cur.get("run_id")), cur.get("job_name") or "",
+                             st["name"], cur.get("workflow") or "",
+                             st["duration_s"], st.get("conclusion"),
+                             int(time.time())))
+                c.commit()
+                a["disk_forecast"] = disk_forecast(
+                    [dict(r) for r in c.execute(
+                        "SELECT ts, disk_used FROM samples "
+                        "WHERE ts > ? ORDER BY ts",
+                        (time.time() - 7 * 86400,))], m["disk_total"])
                 score, alerts = health_and_alerts(m, live, a)
                 body = json.dumps({
                     "metrics": m, "samples": samples, "sample_bucket_s": bucket,
@@ -1350,6 +1449,37 @@ class H(BaseHTTPRequestHandler):
                     ensure_ascii=False).encode()
                 c.close()
             self.send_body(body, "application/json; charset=utf-8")
+        elif u.path == "/api/openapi.json":
+            paths = {p_: {"get": {"summary": p_}} for p_ in (
+                "/healthz", "/api/status", "/api/summary", "/api/jobs",
+                "/api/metrics", "/api/export.csv", "/api/export.json",
+                "/api/backup.db", "/api/selftest")}
+            body = json.dumps({"openapi": "3.0.3",
+                               "info": {"title": "Self Runner Manager",
+                                        "version": APP_VERSION},
+                               "paths": paths}).encode()
+            self.send_body(body, "application/json; charset=utf-8",
+                           cache="public, max-age=3600")
+        elif u.path == "/api/selftest":
+            checks = {}
+            try:
+                c = db()
+                checks["db"] = c.execute("SELECT 1").fetchone()[0] == 1
+                checks["jobs"] = c.execute(
+                    "SELECT COUNT(*) FROM jobs").fetchone()[0]
+                c.close()
+            except Exception as e:
+                checks["db"] = False
+                checks["db_error"] = type(e).__name__
+            checks["diag_dir"] = os.path.isdir(DIAG)
+            checks["runner_dir"] = os.path.isdir(RUNNER_DIR)
+            checks["token_file"] = os.path.isfile(TOKEN_FILE)
+            checks["effective_runner"] = effective_runner_name()
+            checks["version"] = APP_VERSION
+            ok = bool(checks.get("db"))
+            self.send_body(json.dumps({"ok": ok, "checks": checks}).encode(),
+                           "application/json; charset=utf-8",
+                           status=200 if ok else 503)
         elif u.path == "/manifest.webmanifest":
             body = json.dumps({
                 "name": "Self Runner Manager", "short_name": "Runner",

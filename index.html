@@ -179,6 +179,11 @@ img,canvas,svg{max-width:100%}
 <h2 id="sec-insights">{{k012}}</h2>
 <div class="card"><div class="insights" id="insights">…</div></div>
 
+<div class="grid2" style="margin-top:14px">
+  <div class="card"><h3>{{k267}}</h3><div id="fleet" class="mut" style="font-size:13px;line-height:2">…</div></div>
+  <div class="card"><h3>{{k268}}</h3><div id="slowSteps" class="mut" style="font-size:13px;line-height:2">…</div></div>
+</div>
+
 <h2 id="sec-resources">{{k013}}
   <span class="tools">
     <button class="btn rng" data-r="3600">{{k014}}</button>
@@ -573,7 +578,8 @@ function renderLive(d){
     (L.runner&&L.runner.labels?` · ${tr('k239')}<span class="ltr">${esc(L.runner.labels.join(', '))}</span>`:'')+
     (L.rate_limit?` · ${tr('k240')}${faNum(L.rate_limit.remaining)}`:'')+
     (L.clock_skew_s!=null&&Math.abs(L.clock_skew_s)>5?` · ${tr('k264')}${faNum(L.clock_skew_s)}${tr('k265')}`:'')+
-    (L.repos_checked&&L.repos_checked.length>1?`<br>${tr('k266')}<span class="ltr">${esc(L.repos_checked.join(', '))}</span>`:'')+'</div>';
+    (L.repos_checked&&L.repos_checked.length>1?`<br>${tr('k266')}<span class="ltr">${esc(L.repos_checked.join(', '))}</span>`:'')+
+    (L.runner_update&&L.runner_update.outdated?`<br>${tr('k277')}<b>${esc(L.runner_update.current)} → ${esc(L.runner_update.latest)}</b>`:'')+'</div>';
   const el=$('live');el.className='live '+st;el.innerHTML=h;
 }
 function renderJobs(d){
@@ -610,6 +616,12 @@ function renderInsights(d){
     d.running?`${tr('k152')}${esc(d.running.workflow)}${tr('k153')}`:tr('k154'),
     i.success_7d_pct!=null?`${tr('k237')}<b>${faNum(i.success_7d_pct)}${tr('k177')}</b> (${faNum(i.success_7d_n)}${tr('k068')})`:tr('k237')+'–',
     `${tr('k263')}<b>${faNum(d.analytics.busy_pct_7d)}${tr('k177')}</b>`,
+    d.analytics.disk_forecast&&d.analytics.disk_forecast.days_until_full!=null
+      ? `${tr('k272')}<b>${faNum((d.analytics.disk_forecast.bytes_per_day/1073741824).toFixed(2))}${tr('k273')}${faNum(d.analytics.disk_forecast.days_until_full)}${tr('k274')}</b>`
+      : `${tr('k272')}–`,
+    d.analytics.outliers&&d.analytics.outliers.length
+      ? `${tr('k275')}`+d.analytics.outliers.map(o=>`<b>${esc(o.workflow)}</b> ${faNum(o.duration_min)}${tr('k276')}${faNum(o.median_min)}`).join(' · ')
+      : `${tr('k275')}–`,
     d.analytics.failure_reasons&&d.analytics.failure_reasons.length
       ? `${tr('k251')}: `+d.analytics.failure_reasons.map(r=>`<b>${esc(tr('failcat_'+r.category))}</b> ×${faNum(r.jobs)}`).join(' · ')
       : `${tr('k251')}: –`,
@@ -901,6 +913,10 @@ function render(d){
   $('alerts').innerHTML=(d.health&&d.health.alerts.length)
     ? d.health.alerts.map(al=>`<span class="alert ${al.severity}">${esc(tr('alert_'+al.code).replace('{v}',al.value??''))}</span>`).join('')
     : `<span class="alert ok">${tr('k245')}</span>`;
+  $('fleet').innerHTML=(d.live.fleet||[]).map(r=>
+    `${r.status==='online'?(r.busy?'🟠':'🟢'):'🔴'} <b style="color:var(--txt)">${esc(r.name)}</b> <span class="ltr mut">${esc(r.repo)}</span> <span class="mut">${esc((r.labels||[]).join(', '))}</span>`).join('<br>')||'–';
+  $('slowSteps').innerHTML=(a.slowest_steps||[]).map(st=>
+    `<b style="color:var(--txt)">${esc(st.step_name)}</b> · ${tr('k269')}${faNum(st.avg_s)}${tr('k270')}${faNum(st.max_s)}${tr('k271')}${faNum(st.n)}`).join('<br>')||'–';
   renderLive(d);renderInsights(d);renderWave4(d);
   drawResource(d);drawNet(d);drawQuota(d);drawHeat(a);drawCal(a);
   const sel=$('fWf'),cur=sel.value;
