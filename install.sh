@@ -9,5 +9,6 @@ install -m 644 systemd/runner-status.socket systemd/runner-status.service /etc/s
 chown -R runner-status /var/lib/runner-status
 # GitHub token: create /etc/runner-status/token yourself (mode 600, owner runner-status).
 systemctl daemon-reload
-systemctl enable --now runner-status.socket
+systemctl enable runner-status.socket
+systemctl restart runner-status.socket
 echo "Installed. Put the GitHub token in /etc/runner-status/token (chmod 600)."

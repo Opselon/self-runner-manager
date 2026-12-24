@@ -1,0 +1,199 @@
+"""Unit tests for the accuracy-critical logic. Stdlib only:
+    python3 -m unittest discover -s tests -v
+"""
+import os
+import re
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("RUNNER_STATUS_DB", "/tmp/srm-test.db")
+import app  # noqa: E402
+
+
+class TestCounters(unittest.TestCase):
+    def test_delta_normal(self):
+        self.assertEqual(app.counter_delta(150, 100), 50)
+
+    def test_delta_reset_never_negative(self):
+        self.assertEqual(app.counter_delta(10, 999999), 10)
+
+    def test_delta_first_read(self):
+        self.assertEqual(app.counter_delta(10, None), 0)
+
+    def test_physical_iface_filter(self):
+        for good in ("eth0", "ens3", "enp1s0", "wlan0"):
+            self.assertTrue(app.is_physical_iface(good), good)
+        for virtual in ("lo", "docker0", "veth12ab", "br-abc", "wg0",
+                        "awg-sw", "tun0", "tailscale0", "virbr0"):
+            self.assertFalse(app.is_physical_iface(virtual), virtual)
+
+
+class TestPercentile(unittest.TestCase):
+    def test_empty(self):
+        self.assertEqual(app.percentile([], 95), 0)
+
+    def test_median_and_p95(self):
+        vals = list(range(1, 101))
+        self.assertIn(app.percentile(vals, 50), (50, 51))
+        self.assertIn(app.percentile(vals, 95), (95, 96))
+
+    def test_single(self):
+        self.assertEqual(app.percentile([7], 95), 7)
+
+
+class TestSplitSegments(unittest.TestCase):
+    def test_cross_midnight_tehran(self):
+        # 2026-12-24 20:00 UTC = 23:30 Tehran; 60 min job crosses midnight.
+        start = 1766606400  # 2025-12-24 20:00:00 UTC
+        segs = list(app.split_segments(start, start + 3600))
+        days = {}
+        for day, _wd, _h, mins in segs:
+            days[day] = days.get(day, 0) + mins
+        self.assertEqual(len(days), 2)
+        self.assertAlmostEqual(sum(days.values()), 60.0)
+        self.assertAlmostEqual(sorted(days.values())[0], 30.0)
+
+    def test_total_minutes_preserved(self):
+        start = 1766606400
+        segs = list(app.split_segments(start, start + 95 * 60))
+        self.assertAlmostEqual(sum(m for *_x, m in segs), 95.0)
+
+
+class TestBusyUnion(unittest.TestCase):
+    def test_overlap_counted_once(self):
+        rows = [{"start": 0, "end": 3600}, {"start": 1800, "end": 5400}]
+        self.assertEqual(app.union_busy_minutes(rows), 90)
+
+    def test_disjoint(self):
+        rows = [{"start": 0, "end": 600}, {"start": 3600, "end": 4200}]
+        self.assertEqual(app.union_busy_minutes(rows), 20)
+
+
+WORKER_LOG = """[2026-12-24 10:00:00Z INFO Worker] Job message:
+{
+  "k": "workflow",
+  "v": "CI \\"quoted\\""
+}
+{
+  "k": "repository",
+  "v": "Opselon/NSE-Platform"
+}
+{
+  "k": "run_id",
+  "v": "12345"
+}
+{
+  "k": "run_number",
+  "v": "77"
+}
+{
+  "k": "head_ref",
+  "v": "feat/x"
+}
+{
+  "k": "event_name",
+  "v": "pull_request"
+}
+"DisplayName": "build (ubuntu)"
+refs/pull/42/merge
+{
+  "k": "title",
+  "v": "Fix \\"thing\\" now"
+}
+[2026-12-24 10:12:30Z INFO Worker] Job result after all job steps finish: Succeeded
+[2026-12-24 10:12:31Z INFO Worker] Job completed.
+"""
+
+
+class TestParseWorker(unittest.TestCase):
+    def test_parse_with_escaped_quotes(self):
+        j = app.parse_worker_text(WORKER_LOG, "Worker_1.log")
+        self.assertEqual(j["workflow"], 'CI "quoted"')
+        self.assertEqual(j["pr_title"], 'Fix "thing" now')
+        self.assertEqual(j["pr_number"], 42)
+        self.assertEqual(j["result"], "Succeeded")
+        self.assertFalse(j["running"])
+        self.assertAlmostEqual(j["duration_min"], 12.52, places=1)
+
+    def test_running_job(self):
+        text = WORKER_LOG.split("Job result")[0]
+        j = app.parse_worker_text(text, "Worker_2.log")
+        self.assertTrue(j["running"])
+        self.assertEqual(j["result"], "Running")
+
+    def test_garbage(self):
+        self.assertIsNone(app.parse_worker_text("hello", "Worker_3.log"))
+
+
+class TestLabels(unittest.TestCase):
+    def test_subset_matches(self):
+        self.assertTrue(app.labels_match(
+            ["self-hosted", "nexus-2core"],
+            ["self-hosted", "Linux", "X64", "nexus-2core"]))
+
+    def test_missing_label_no_match(self):
+        self.assertFalse(app.labels_match(
+            ["self-hosted", "windows"], ["self-hosted", "Linux"]))
+
+    def test_case_insensitive(self):
+        self.assertTrue(app.labels_match(["Self-Hosted"], ["self-hosted"]))
+
+    def test_unknown(self):
+        self.assertIsNone(app.labels_match(None, ["self-hosted"]))
+        self.assertIsNone(app.labels_match(["self-hosted"], None))
+
+
+class TestEta(unittest.TestCase):
+    def test_eta_from_same_workflow_job(self):
+        rows = [{"workflow": "CI", "job": "build", "result": "Succeeded",
+                 "duration_min": d} for d in (10, 12, 11, 13, 12)]
+        import time
+        running = {"workflow": "CI", "job": "build",
+                   "start": int(time.time()) - 300}
+        eta = app.eta_for(rows, running)
+        self.assertEqual(eta["based_on"], 5)
+        self.assertAlmostEqual(eta["expected_min"], 12, delta=1)
+        self.assertAlmostEqual(eta["remaining_min"], 7, delta=1)
+
+    def test_eta_no_history(self):
+        self.assertIsNone(app.eta_for([], {"workflow": "X", "job": "y",
+                                           "start": 0}))
+
+
+class TestCsvSafe(unittest.TestCase):
+    def test_formula_neutralised(self):
+        for v in ("=cmd", "+cmd", "-cmd", "@cmd"):
+            self.assertTrue(app.csv_safe(v).startswith("'"))
+        self.assertEqual(app.csv_safe("CI"), "CI")
+        self.assertEqual(app.csv_safe(None), "")
+
+
+class TestDownsample(unittest.TestCase):
+    def test_bucket_average(self):
+        rows = [{"ts": 1000 + i * 20, "cpu_pct": 50.0, "ram_used": 100,
+                 "rx_rate": 10, "tx_rate": 5, "rx_total": i,
+                 "tx_total": i, "disk_used": 7} for i in range(5000)]
+        out, bucket = app.downsample(rows, max_points=100)
+        self.assertLessEqual(len(out), 101)
+        self.assertGreater(bucket, 20)
+        self.assertEqual(out[0]["cpu_pct"], 50.0)
+
+    def test_small_untouched(self):
+        rows = [{"ts": 1, "cpu_pct": 1.0, "ram_used": 1, "rx_rate": 1,
+                 "tx_rate": 1, "rx_total": 1, "tx_total": 1, "disk_used": 1}]
+        out, bucket = app.downsample(rows)
+        self.assertEqual((len(out), bucket), (1, 0))
+
+
+class TestI18nSync(unittest.TestCase):
+    def keys(self, name):
+        path = os.path.join(os.path.dirname(__file__), "..", "lang", name)
+        return set(re.findall(r'"(k\d+|disk_\w+|alert_\w+)"\s*:', open(path).read()))
+
+    def test_en_fa_keys_in_sync(self):
+        self.assertEqual(self.keys("en.js"), self.keys("fa.js"))
+
+
+if __name__ == "__main__":
+    unittest.main()

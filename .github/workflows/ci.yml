@@ -1,0 +1,33 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile
+        run: python3 -m py_compile app.py tests/test_app.py
+      - name: Unit tests (accuracy logic + i18n key sync)
+        run: python3 -m unittest discover -s tests -v
+      - name: JS syntax
+        run: |
+          node --check i18n.js
+          node --check lang/en.js
+          node --check lang/fa.js
+          python3 - <<'EOF'
+          import re
+          s = open('index.html').read()
+          open('/tmp/main.js', 'w').write(re.findall(r'<script>(.*?)</script>', s, re.S)[-1])
+          EOF
+          node --check /tmp/main.js

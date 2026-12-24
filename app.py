@@ -1,96 +1,302 @@
 #!/usr/bin/env python3
 """Self Runner Manager — GitHub Actions self-hosted runner status page.
+
 Stdlib only. SQLite persistence. Bilingual UI (English main, Persian).
-Scale-to-zero: systemd socket activation starts this on first
-connection; process exits after IDLE_EXIT seconds without requests,
-so idle footprint is exactly zero (no process, no RAM, no CPU)."""
-import csv, io, json, os, re, socket, sqlite3, threading, time, urllib.request
+Scale-to-zero: systemd socket activation starts this on first connection;
+the process exits after IDLE_EXIT seconds without requests, so the idle
+footprint is exactly zero (no process, no RAM, no CPU).
+
+Accuracy rules (v2):
+- CPU / network rates are measured over a stated window (cpu_window_s);
+  the first request after wake-up takes a short real sample instead of
+  reporting a fabricated 0%.
+- Traffic counters only sum physical interfaces (tunnels / bridges /
+  veth pairs would double-count the same bytes) and handle counter
+  resets per direction.
+- Job minutes are split across the actual hours/days they ran in
+  (a job crossing midnight no longer dumps all minutes on its start day).
+- Success % excludes cancelled/unknown jobs from the denominator;
+  busy % is the union of job intervals, never above 100.
+- Queue truth comes from the GitHub jobs API: a queued run is only
+  labelled "for this runner" when a queued job's labels are a subset of
+  this runner's labels. Current-job step progress comes from the same API.
+- When GitHub is unreachable the payload says so (live.error / source)
+  instead of silently presenting local guesses as GitHub truth.
+"""
+import csv, gzip, hashlib, io, json, os, re, socket, sqlite3, threading
+import time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
+
+APP_VERSION = "2.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
 DB = os.environ.get("RUNNER_STATUS_DB", "/var/lib/runner-status/status.db")
 DIAG = os.environ.get("RUNNER_DIAG_DIR", "/home/github-runner/actions-runner/_diag")
 RUNNER_DIR = os.environ.get("RUNNER_DIR", "/home/github-runner/actions-runner")
-REPO = os.environ.get("RUNNER_REPO", "Opselon/NSE-Platform")
+# One repo, or several comma-separated repos sharing this runner.
+REPOS = [r.strip() for r in
+         os.environ.get("RUNNER_REPO", "Opselon/NSE-Platform").split(",") if r.strip()]
+REPO = REPOS[0] if REPOS else ""
 RUNNER_NAME = os.environ.get("RUNNER_NAME", "geneva-runner-nse")
 TOKEN_FILE = os.environ.get("RUNNER_TOKEN_FILE", "/etc/runner-status/token")
-QUOTA = int(float(os.environ.get("RUNNER_QUOTA_TB", "5")) * 1000**4)
+QUOTA = int(os.environ.get("RUNNER_QUOTA_BYTES") or
+            float(os.environ.get("RUNNER_QUOTA_TB", "5")) * 1000**4)
 QUOTA_DAYS = int(os.environ.get("RUNNER_QUOTA_DAYS", "30"))
 IDLE_EXIT = int(os.environ.get("RUNNER_IDLE_EXIT", "120"))
+# Day/hour bucketing offset (Tehran = UTC+3:30 = 210 minutes, no DST).
+TZ_OFFSET_MIN = int(os.environ.get("RUNNER_TZ_OFFSET_MIN", "210"))
+TZ_OFFSET = TZ_OFFSET_MIN * 60
+# Optional explicit interface allow-list, e.g. RUNNER_NET_IFACES=eth0,ens3
+NET_IFACES = [s.strip() for s in
+              os.environ.get("RUNNER_NET_IFACES", "").split(",") if s.strip()]
+SAMPLE_RETENTION_DAYS = int(os.environ.get("RUNNER_SAMPLE_RETENTION_DAYS", "30"))
+
 last_req = time.time()
 prev = {}
+prev_proc = {}
 lock = threading.Lock()
-_disk_cache = {"t": 0, "v": None}
+_disk_cache = {"t": 0, "v": None, "refreshing": False}
+_parse_cache = {}
+_db_ready = False
 
+
+# --------------------------------------------------------------------- db
 def db():
-    c = sqlite3.connect(DB)
+    global _db_ready
+    c = sqlite3.connect(DB, timeout=5)
     c.row_factory = sqlite3.Row
-    c.executescript("""
-    CREATE TABLE IF NOT EXISTS jobs(
-      id TEXT PRIMARY KEY, workflow TEXT, job TEXT, repository TEXT,
-      run_id TEXT, run_number TEXT, actor TEXT, event TEXT, branch TEXT,
-      start INTEGER, end INTEGER, duration_min REAL, result TEXT);
-    CREATE TABLE IF NOT EXISTS samples(
-      ts INTEGER, cpu_pct REAL, ram_used INTEGER, rx_rate INTEGER, tx_rate INTEGER);
-    CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);""")
-    jcols = [r[1] for r in c.execute("PRAGMA table_info(jobs)")]
-    for col, typ in (("pr_number","INTEGER"),("pr_title","TEXT")):
-        if col not in jcols:
-            c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
-    cols = [r[1] for r in c.execute("PRAGMA table_info(samples)")]
-    for col in ("rx_total", "tx_total", "disk_used"):
-        if col not in cols:
-            c.execute(f"ALTER TABLE samples ADD COLUMN {col} INTEGER DEFAULT 0")
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA synchronous=NORMAL")
+    c.execute("PRAGMA busy_timeout=5000")
+    if not _db_ready:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS jobs(
+          id TEXT PRIMARY KEY, workflow TEXT, job TEXT, repository TEXT,
+          run_id TEXT, run_number TEXT, actor TEXT, event TEXT, branch TEXT,
+          start INTEGER, end INTEGER, duration_min REAL, result TEXT,
+          pr_number INTEGER, pr_title TEXT);
+        CREATE TABLE IF NOT EXISTS samples(
+          ts INTEGER, cpu_pct REAL, ram_used INTEGER, rx_rate INTEGER,
+          tx_rate INTEGER, rx_total INTEGER DEFAULT 0,
+          tx_total INTEGER DEFAULT 0, disk_used INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+        CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
+        CREATE INDEX IF NOT EXISTS idx_jobs_start ON jobs(start);""")
+        # Migrate pre-v2 databases in place.
+        jcols = [r[1] for r in c.execute("PRAGMA table_info(jobs)")]
+        for col, typ in (("pr_number", "INTEGER"), ("pr_title", "TEXT")):
+            if col not in jcols:
+                c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
+        cols = [r[1] for r in c.execute("PRAGMA table_info(samples)")]
+        for col in ("rx_total", "tx_total", "disk_used"):
+            if col not in cols:
+                c.execute(f"ALTER TABLE samples ADD COLUMN {col} INTEGER DEFAULT 0")
+        c.commit()
+        _db_ready = True
     return c
+
 
 def read(p):
     with open(p) as f:
         return f.read()
 
+
+# ------------------------------------------------------------------ system
 def cpu_times():
-    p = [int(x) for x in read("/proc/stat").splitlines()[0].split()[1:]]
-    return sum(p), p[3] + p[4]
+    """(total, idle, [(total, idle) per core]) from /proc/stat."""
+    total = idle = 0
+    cores = []
+    for line in read("/proc/stat").splitlines():
+        parts = line.split()
+        if not parts or not parts[0].startswith("cpu"):
+            break
+        p = [int(x) for x in parts[1:]]
+        t, i = sum(p), p[3] + p[4]  # idle + iowait
+        if parts[0] == "cpu":
+            total, idle = t, i
+        else:
+            cores.append((t, i))
+    return total, idle, cores
+
+
+_VIRTUAL_PREFIXES = ("lo", "docker", "veth", "br-", "virbr", "wg", "awg",
+                     "tun", "tap", "zt", "tailscale", "utun", "ppp",
+                     "gre", "ip6tnl", "sit", "bond", "dummy", "kube",
+                     "cni", "flannel", "cali", "wgcf", "warp", "psiphon",
+                     "tor", "xray", "sing", "hysteria")
+
+
+def is_physical_iface(name):
+    """Physical NICs only — tunnel/bridge/veth traffic is the same bytes
+    already counted on the physical interface underneath."""
+    if NET_IFACES:
+        return name in NET_IFACES
+    return not name.startswith(_VIRTUAL_PREFIXES)
+
 
 def net():
     rx = tx = 0
+    ifaces = []
     for line in read("/proc/net/dev").splitlines()[2:]:
         name, rest = line.split(":", 1)
         n = name.strip()
-        if n in ("lo", "docker0") or n.startswith(("veth", "br-")):
+        if not is_physical_iface(n):
             continue
-        f = rest.split(); rx += int(f[0]); tx += int(f[8])
-    return rx, tx
+        f = rest.split()
+        rx += int(f[0]); tx += int(f[8])
+        ifaces.append(n)
+    return rx, tx, ifaces
 
-def dir_size(path, max_entries=200000):
-    total = n = 0
+
+def counter_delta(new, old):
+    """Bytes since last read; a reset/wrap counts from zero, never negative."""
+    if old is None:
+        return 0
+    return new - old if new >= old else new
+
+
+def disk_io():
+    """Cumulative (read_bytes, write_bytes) over whole physical disks."""
+    rd = wr = 0
     try:
-        for root, dirs, files in os.walk(path):
-            for f in files:
-                n += 1
-                if n > max_entries:
-                    return total
-                try:
-                    total += os.lstat(os.path.join(root, f)).st_size
-                except OSError:
-                    pass
-    except OSError:
+        for line in read("/proc/diskstats").splitlines():
+            f = line.split()
+            if len(f) < 14:
+                continue
+            name = f[2]
+            if re.match(r"^(loop|ram|dm-|md|sr|fd|zram)", name):
+                continue
+            if re.search(r"(p?\d+)$", name) and not re.match(r"^nvme\d+n\d+$", name):
+                continue  # partition, its whole disk is counted already
+            rd += int(f[5]) * 512
+            wr += int(f[9]) * 512
+    except Exception:
         pass
-    return total
+    return rd, wr
+
+
+def pressure():
+    out = {}
+    for kind in ("cpu", "memory", "io"):
+        try:
+            for line in read(f"/proc/pressure/{kind}").splitlines():
+                if line.startswith("some"):
+                    m = re.search(r"avg60=([\d.]+)", line)
+                    if m:
+                        out[kind + "_some_avg60"] = float(m.group(1))
+        except Exception:
+            pass
+    return out
+
+
+def cpu_temp_c():
+    best = None
+    try:
+        base = "/sys/class/thermal"
+        for d in os.listdir(base):
+            if not d.startswith("thermal_zone"):
+                continue
+            try:
+                v = int(read(os.path.join(base, d, "temp")).strip()) / 1000.0
+                if 0 < v < 130:
+                    best = v if best is None else max(best, v)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return round(best, 1) if best is not None else None
+
+
+def runner_processes(dt):
+    """Runner.Listener / Runner.Worker processes: pid, RSS, CPU% (1 core=100)."""
+    out = []
+    hz = os.sysconf("SC_CLK_TCK")
+    seen = set()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except Exception:
+        return out
+    for pid in pids:
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().decode(
+                "utf-8", "replace")
+            if "Runner.Listener" not in cmd and "Runner.Worker" not in cmd:
+                continue
+            name = "listener" if "Runner.Listener" in cmd else "worker"
+            stat = read(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()
+            jiffies = int(stat[11]) + int(stat[12])  # utime + stime
+            rss = 0
+            for line in read(f"/proc/{pid}/status").splitlines():
+                if line.startswith("VmRSS:"):
+                    rss = int(line.split()[1]) * 1024
+            cpu = None
+            if pid in prev_proc and dt and dt > 0.2:
+                cpu = round(100.0 * (jiffies - prev_proc[pid]) / hz / dt, 1)
+            prev_proc[pid] = jiffies
+            seen.add(pid)
+            out.append({"name": name, "pid": int(pid), "rss_bytes": rss,
+                        "cpu_pct": cpu})
+        except Exception:
+            continue
+    for pid in list(prev_proc):
+        if pid not in seen:
+            del prev_proc[pid]
+    return sorted(out, key=lambda p: p["name"])
+
+
+def dir_size(path, max_entries=120000):
+    """Actual on-disk bytes (st_blocks), hardlinks counted once.
+    Returns (bytes, entries_scanned, truncated)."""
+    total = n = 0
+    seen_inodes = set()
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    n += 1
+                    if n > max_entries:
+                        return total, n, True
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        elif e.is_file(follow_symlinks=False):
+                            st = e.stat(follow_symlinks=False)
+                            if st.st_nlink > 1:
+                                key = (st.st_dev, st.st_ino)
+                                if key in seen_inodes:
+                                    continue
+                                seen_inodes.add(key)
+                            total += (st.st_blocks * 512 if st.st_blocks
+                                      else st.st_size)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total, n, False
+
 
 def _disk_refresh():
     try:
-        work = dir_size(os.path.join(RUNNER_DIR, "_work"), 20000)
-        home = max(0, dir_size("/home", 20000) - work)
-        out = [{"label": "work", "bytes": work},
-               {"label": "ci_cache", "bytes": dir_size(os.environ.get("RUNNER_CI_CACHE_DIR", "/var/cache/nse-ci"), 20000)},
-               {"label": "logs", "bytes": dir_size("/var/log", 20000)},
-               {"label": "home", "bytes": home}]
+        work, wn, wt = dir_size(os.path.join(RUNNER_DIR, "_work"))
+        home_all, hn, ht = dir_size("/home")
+        # Subtracting is only sound when both scans completed.
+        home = max(0, home_all - work) if not (wt or ht) else home_all
+        ci, cn, ct = dir_size(os.environ.get("RUNNER_CI_CACHE_DIR",
+                                             "/var/cache/nse-ci"))
+        logs, ln, lt = dir_size("/var/log")
+        out = [{"label": "work", "bytes": work, "truncated": wt},
+               {"label": "ci_cache", "bytes": ci, "truncated": ct},
+               {"label": "logs", "bytes": logs, "truncated": lt},
+               {"label": "home", "bytes": home, "truncated": ht}]
         _disk_cache.update(t=time.time(), v=out, refreshing=False)
     except Exception:
         _disk_cache["refreshing"] = False
+
 
 def disk_breakdown():
     now = time.time()
@@ -101,96 +307,183 @@ def disk_breakdown():
         threading.Thread(target=_disk_refresh, daemon=True).start()
     return _disk_cache["v"] or []
 
-def runner_version():
-    for name in (".runner",):
-        try:
-            d = json.loads(read(os.path.join(RUNNER_DIR, name)).lstrip("\ufeff"))
-            return d.get("agentName", ""), d.get("poolName", "")
-        except Exception:
-            pass
+
+def runner_identity():
+    """(version, agent_name). Version comes from the listener assembly
+    metadata — .runner's agentName is the runner NAME, not a version."""
+    version = ""
     try:
-        for f in os.listdir(RUNNER_DIR):
-            if f.startswith("run-helper") or f == "config.sh":
-                pass
         v = read(os.path.join(RUNNER_DIR, "bin", "Runner.Listener.deps.json"))
         m = re.search(r'"Runner\.Listener/([\d.]+)"', v)
         if m:
-            return m.group(1), ""
+            version = m.group(1)
     except Exception:
         pass
-    return "", ""
+    name = ""
+    try:
+        d = json.loads(read(os.path.join(RUNNER_DIR, ".runner")).lstrip("\ufeff"))
+        name = d.get("agentName", "")
+    except Exception:
+        pass
+    return version, name
+
 
 def metrics(c):
     now = time.time()
-    total, idle = cpu_times(); rx, tx = net()
+    total, idle, cores = cpu_times()
+    rx, tx, ifaces = net()
+    dio_r, dio_w = disk_io()
+    # First request after wake-up (or a long gap): take a short real
+    # sample so CPU/network are measured, never a fabricated zero.
+    if not prev or now - prev.get("t", 0) > 60:
+        time.sleep(0.25)
+        total, idle, cores = cpu_times()
+        rx, tx, ifaces = net()
+        dio_r, dio_w = disk_io()
+        prev.update(t=time.time(), total=total, idle=idle, cores=cores,
+                    rx=rx, tx=tx, dio_r=dio_r, dio_w=dio_w)
+        now = time.time()
+        time.sleep(0.25)
+        total, idle, cores = cpu_times()
+        rx, tx, ifaces = net()
+        dio_r, dio_w = disk_io()
+        now = time.time()
+    dt = now - prev["t"]
     cpu = rxr = txr = 0.0
-    if prev:
-        dt = now - prev["t"]
-        if dt > 0.2:
-            d = total - prev["total"]
-            if d > 0:
-                cpu = 100.0 * (1 - (idle - prev["idle"]) / d)
-            rxr = max(0, rx - prev["rx"]) / dt
-            txr = max(0, tx - prev["tx"]) / dt
-    prev.update(t=now, total=total, idle=idle, rx=rx, tx=tx)
+    per_core = []
+    if dt > 0.05:
+        d = total - prev["total"]
+        if d > 0:
+            cpu = 100.0 * (1 - (idle - prev["idle"]) / d)
+        rxr = counter_delta(rx, prev["rx"]) / dt
+        txr = counter_delta(tx, prev["tx"]) / dt
+        for (t1, i1), (t0, i0) in zip(cores, prev.get("cores") or []):
+            dd = t1 - t0
+            per_core.append(round(max(0.0, min(100.0,
+                              100.0 * (1 - (i1 - i0) / dd))), 1) if dd > 0 else 0.0)
+    dio_rd = counter_delta(dio_r, prev.get("dio_r")) / dt if dt > 0.05 else 0
+    dio_wr = counter_delta(dio_w, prev.get("dio_w")) / dt if dt > 0.05 else 0
+    prev.update(t=now, total=total, idle=idle, cores=cores, rx=rx, tx=tx,
+                dio_r=dio_r, dio_w=dio_w)
+
     row = c.execute("SELECT v FROM kv WHERE k='traffic'").fetchone()
     tr = json.loads(row["v"]) if row else {"rx": 0, "tx": 0, "lrx": None, "ltx": None}
     tr.setdefault("since", int(now))
     if tr["lrx"] is not None:
-        if rx >= tr["lrx"]:
-            tr["rx"] += rx - tr["lrx"]; tr["tx"] += tx - tr["ltx"]
-        else:
-            tr["rx"] += rx; tr["tx"] += tx
+        tr["rx"] += counter_delta(rx, tr["lrx"])
+        tr["tx"] += counter_delta(tx, tr["ltx"])
     tr["lrx"], tr["ltx"] = rx, tx
     c.execute("INSERT OR REPLACE INTO kv VALUES('traffic',?)", (json.dumps(tr),))
+
     mem = {}
     for line in read("/proc/meminfo").splitlines():
-        k, v = line.split(":", 1); mem[k] = int(v.split()[0]) * 1024
+        k, v = line.split(":", 1)
+        mem[k] = int(v.split()[0]) * 1024
     st = os.statvfs("/")
+    disk_total = st.f_blocks * st.f_frsize
+    disk_used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    disk_avail = st.f_bavail * st.f_frsize
+    # df-style percent: reserved blocks are not usable space.
+    disk_pct = round(100.0 * disk_used / (disk_used + disk_avail), 1) \
+        if (disk_used + disk_avail) else 0.0
     used_traf = tr["rx"] + tr["tx"]
     elapsed_d = max((now - tr["since"]) / 86400, 1 / 24)
     burn_day = used_traf / elapsed_d
+    ver, agent_name = runner_identity()
     m = {"ts": int(now), "hostname": os.uname().nodename,
+         "app_version": APP_VERSION,
+         "runner_name": RUNNER_NAME, "runner_agent_name": agent_name,
+         "runner_version": ver, "repos": REPOS,
+         "tz_offset_min": TZ_OFFSET_MIN,
          "uptime_s": int(float(read("/proc/uptime").split()[0])),
-         "cpu_pct": round(max(0.0, min(100.0, cpu)), 1), "cpu_cores": os.cpu_count(),
+         "cpu_pct": round(max(0.0, min(100.0, cpu)), 1),
+         "cpu_per_core": per_core,
+         "cpu_window_s": round(dt, 2),
+         "cpu_cores": os.cpu_count(),
+         "cpu_temp_c": cpu_temp_c(),
          "load": [float(x) for x in read("/proc/loadavg").split()[:3]],
-         "ram_total": mem["MemTotal"], "ram_used": mem["MemTotal"] - mem["MemAvailable"],
+         "pressure": pressure(),
+         "ram_total": mem["MemTotal"],
+         "ram_used": mem["MemTotal"] - mem["MemAvailable"],
+         "ram_available": mem["MemAvailable"],
          "swap_total": mem.get("SwapTotal", 0),
          "swap_used": mem.get("SwapTotal", 0) - mem.get("SwapFree", 0),
-         "disk_total": st.f_blocks * st.f_frsize,
-         "disk_used": (st.f_blocks - st.f_bfree) * st.f_frsize,
+         "disk_total": disk_total, "disk_used": disk_used,
+         "disk_avail": disk_avail, "disk_pct": disk_pct,
+         "disk_read_rate": int(dio_rd), "disk_write_rate": int(dio_wr),
          "rx_rate": int(rxr), "tx_rate": int(txr),
+         "net_ifaces": ifaces,
          "rx_total": tr["rx"], "tx_total": tr["tx"], "quota_bytes": QUOTA,
+         "quota_days": QUOTA_DAYS,
          "traffic_since": tr["since"],
          "burn_bytes_day": int(burn_day),
          "projected_30d": int(burn_day * QUOTA_DAYS),
-         "quota_days_left": round((QUOTA - used_traf) / burn_day, 1) if burn_day > 0 else None,
+         "quota_days_left": round((QUOTA - used_traf) / burn_day, 1)
+                            if burn_day > 0 else None,
+         "runner_processes": runner_processes(dt),
          "disk_breakdown": disk_breakdown()}
-    ver, _ = runner_version()
-    m["runner_version"] = ver
     last = c.execute("SELECT MAX(ts) t FROM samples").fetchone()["t"] or 0
     if now - last >= 20:
         c.execute("INSERT INTO samples VALUES(?,?,?,?,?,?,?,?)",
-                  (m["ts"], m["cpu_pct"], m["ram_used"], m["rx_rate"], m["tx_rate"],
-                   tr["rx"], tr["tx"], m["disk_used"]))
-        c.execute("DELETE FROM samples WHERE ts < ?", (now - 7 * 86400,))
+                  (m["ts"], m["cpu_pct"], m["ram_used"], m["rx_rate"],
+                   m["tx_rate"], tr["rx"], tr["tx"], m["disk_used"]))
+        c.execute("DELETE FROM samples WHERE ts < ?",
+                  (now - SAMPLE_RETENTION_DAYS * 86400,))
     c.commit()
     return m
 
-KV = re.compile(r'"k":\s*"(\w+)",\s*\n?\s*"v":\s*"([^"]*)"')
+
+def downsample(rows, max_points=720):
+    """Bucket-average samples so a 7d/30d chart stays light and honest
+    (bucket_s tells the UI the real resolution; gaps stay visible)."""
+    if len(rows) <= max_points:
+        return rows, 0
+    span = max(1, rows[-1]["ts"] - rows[0]["ts"])
+    bucket = max(20, span // max_points)
+    out, cur = [], None
+    for r in rows:
+        b = r["ts"] // bucket * bucket
+        if cur is None or cur["ts"] != b:
+            cur = {"ts": b, "_n": 0, "cpu_pct": 0.0, "ram_used": 0,
+                   "rx_rate": 0, "tx_rate": 0, "rx_total": 0,
+                   "tx_total": 0, "disk_used": 0}
+            out.append(cur)
+        cur["_n"] += 1
+        cur["cpu_pct"] += r["cpu_pct"] or 0
+        cur["ram_used"] += r["ram_used"] or 0
+        cur["rx_rate"] += r["rx_rate"] or 0
+        cur["tx_rate"] += r["tx_rate"] or 0
+        cur["rx_total"] = max(cur["rx_total"], r["rx_total"] or 0)
+        cur["tx_total"] = max(cur["tx_total"], r["tx_total"] or 0)
+        cur["disk_used"] = r["disk_used"] or 0
+    for cur in out:
+        n = cur.pop("_n")
+        cur["cpu_pct"] = round(cur["cpu_pct"] / n, 1)
+        cur["ram_used"] = int(cur["ram_used"] / n)
+        cur["rx_rate"] = int(cur["rx_rate"] / n)
+        cur["tx_rate"] = int(cur["tx_rate"] / n)
+    return out, bucket
+
+
+# -------------------------------------------------------------------- jobs
+KV = re.compile(r'"k":\s*"([\w.]+)",\s*\n?\s*"v":\s*"((?:\\.|[^"\\])*)"')
 TS = re.compile(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})Z")
 WANT = {"workflow", "repository", "run_id", "run_number", "actor",
-        "event_name", "head_ref", "ref_name"}
+        "event_name", "head_ref", "ref_name", "job"}
 
-def parse_worker(path):
+
+def _unesc(v):
     try:
-        text = read(path)
+        return json.loads('"' + v + '"')
     except Exception:
-        return None
+        return v
+
+
+def parse_worker_text(text, filename):
     ctx = {}
     for k, v in KV.findall(text):
         if k in WANT and k not in ctx:
-            ctx[k] = v
+            ctx[k] = _unesc(v)
     stamps = TS.findall(text)
     if not stamps or "workflow" not in ctx:
         return None
@@ -199,12 +492,12 @@ def parse_worker(path):
     end = datetime.strptime(stamps[-1], fmt).replace(tzinfo=timezone.utc)
     done = "Job completed." in text
     m = re.search(r"Job result after all job steps finish: (\w+)", text)
-    dn = re.search(r'"DisplayName":\s*"([^"]+)"', text)
+    dn = re.search(r'"DisplayName":\s*"((?:\\.|[^"\\])*)"', text)
     prm = re.search(r"refs/pull/(\d+)/merge", text)
-    prt = re.search(r'"k":\s*"title",\s*\n?\s*"v":\s*"([^"]*)"', text)
-    return {"id": f"{ctx.get('run_id','?')}-{os.path.basename(path)}",
+    prt = re.search(r'"k":\s*"title",\s*\n?\s*"v":\s*"((?:\\.|[^"\\])*)"', text)
+    return {"id": f"{ctx.get('run_id','?')}-{filename}",
             "workflow": ctx.get("workflow", "?"),
-            "job": dn.group(1) if dn else "—",
+            "job": _unesc(dn.group(1)) if dn else ctx.get("job", "—"),
             "repository": ctx.get("repository", "?"),
             "run_id": ctx.get("run_id", ""), "run_number": ctx.get("run_number", ""),
             "actor": ctx.get("actor", ""), "event": ctx.get("event_name", ""),
@@ -213,99 +506,191 @@ def parse_worker(path):
             "duration_min": round((end - start).total_seconds() / 60, 2),
             "result": m.group(1) if m else ("Running" if not done else "Unknown"),
             "pr_number": int(prm.group(1)) if prm else None,
-            "pr_title": prt.group(1) if prt and prm else "",
+            "pr_title": _unesc(prt.group(1)) if prt and prm else "",
             "running": not done}
 
-def p95(vals):
+
+def parse_worker(path):
+    try:
+        return parse_worker_text(read(path), os.path.basename(path))
+    except Exception:
+        return None
+
+
+def percentile(vals, q):
+    """Nearest-rank percentile (q in 0..100)."""
     if not vals:
         return 0
     s = sorted(vals)
-    return round(s[min(len(s) - 1, int(0.95 * len(s)))], 2)
+    idx = max(0, min(len(s) - 1, int(q / 100 * len(s) + 0.5) - 1))
+    return round(s[idx], 2)
+
+
+def p95(vals):
+    return percentile(vals, 95)
+
+
+def split_segments(start, end):
+    """Yield (day_key, weekday Mon=0, hour, minutes) splitting a job at
+    local hour boundaries so minutes land in the hour/day they ran in."""
+    if end <= start:
+        end = start + 1
+    t = start
+    while t < end:
+        local = t + TZ_OFFSET
+        next_hour = (local // 3600 + 1) * 3600 - TZ_OFFSET
+        seg_end = min(end, next_hour)
+        d = datetime.fromtimestamp(local, timezone.utc)
+        yield d.strftime("%Y-%m-%d"), d.weekday(), d.hour, (seg_end - t) / 60
+        t = seg_end
+
+
+def union_busy_minutes(rows):
+    """Minutes the runner was actually occupied (overlaps counted once)."""
+    iv = sorted((j["start"], max(j["end"], j["start"] + 1)) for j in rows)
+    total, cs, ce = 0, None, None
+    for s, e in iv:
+        if cs is None:
+            cs, ce = s, e
+        elif s <= ce:
+            ce = max(ce, e)
+        else:
+            total += ce - cs
+            cs, ce = s, e
+    if cs is not None:
+        total += ce - cs
+    return total / 60
+
+
+def eta_for(rows, running):
+    """Expected duration of the running job from history of the same
+    workflow+job (falling back to the workflow). Median-based, with the
+    sample size so the UI can show how much to trust it."""
+    if not running:
+        return None
+    exact = [j["duration_min"] for j in rows
+             if j["workflow"] == running["workflow"]
+             and j["job"] == running["job"]
+             and j["result"] in ("Succeeded", "Failed")]
+    pool, basis = (exact, "workflow+job") if len(exact) >= 2 else (
+        [j["duration_min"] for j in rows
+         if j["workflow"] == running["workflow"]
+         and j["result"] in ("Succeeded", "Failed")], "workflow")
+    if not pool:
+        return None
+    expected = percentile(pool, 50)
+    elapsed = max(0.0, (time.time() - running["start"]) / 60)
+    return {"expected_min": expected, "p95_min": percentile(pool, 95),
+            "elapsed_min": round(elapsed, 1),
+            "remaining_min": round(max(0.0, expected - elapsed), 1),
+            "over_expected": elapsed > expected,
+            "based_on": len(pool), "basis": basis}
+
 
 def analytics(c, running):
     rows = [dict(r) for r in c.execute("SELECT * FROM jobs ORDER BY start")]
     now = int(time.time())
     by_wf = {}
+    days = {}          # day -> {jobs(start-day), minutes(split), ok, failed}
+    heat = [[0.0] * 24 for _ in range(7)]
+    stack_by_day = {}  # day -> {workflow: split minutes}
     for j in rows:
         w = by_wf.setdefault(j["workflow"], {"jobs": 0, "minutes": 0.0,
-                             "ok": 0, "durations": [], "last": 0})
+                             "ok": 0, "failed": 0, "durations": [], "last": 0})
         w["jobs"] += 1; w["minutes"] += j["duration_min"]
         w["ok"] += j["result"] == "Succeeded"
-        w["durations"].append(j["duration_min"]); w["last"] = max(w["last"], j["start"])
-    workflows = [{"workflow": k, "jobs": w["jobs"],
-                  "minutes": round(w["minutes"], 1),
-                  "avg_min": round(w["minutes"] / w["jobs"], 2),
-                  "p95_min": p95(w["durations"]),
-                  "success_pct": round(100 * w["ok"] / w["jobs"]),
-                  "last": w["last"]}
-                 for k, w in sorted(by_wf.items(), key=lambda x: -x[1]["minutes"])]
-    # daily minutes, Tehran day buckets (UTC+3:30)
-    days = {}
-    for j in rows:
-        d = datetime.fromtimestamp(j["start"] + 12600, timezone.utc).strftime("%Y-%m-%d")
-        e = days.setdefault(d, {"day": d, "jobs": 0, "minutes": 0.0, "ok": 0})
-        e["jobs"] += 1; e["minutes"] += j["duration_min"]
+        w["failed"] += j["result"] == "Failed"
+        w["durations"].append(j["duration_min"])
+        w["last"] = max(w["last"], j["start"])
+        start_day = datetime.fromtimestamp(j["start"] + TZ_OFFSET,
+                                           timezone.utc).strftime("%Y-%m-%d")
+        e = days.setdefault(start_day, {"day": start_day, "jobs": 0,
+                                        "minutes": 0.0, "ok": 0, "failed": 0})
+        e["jobs"] += 1
         e["ok"] += j["result"] == "Succeeded"
+        e["failed"] += j["result"] == "Failed"
+        for day, weekday, hour, mins in split_segments(j["start"], j["end"]):
+            de = days.setdefault(day, {"day": day, "jobs": 0, "minutes": 0.0,
+                                       "ok": 0, "failed": 0})
+            de["minutes"] += mins
+            heat[weekday][hour] += mins
+            sd = stack_by_day.setdefault(day, {})
+            sd[j["workflow"]] = sd.get(j["workflow"], 0.0) + mins
+
+    def day_key(ts):
+        return datetime.fromtimestamp(ts + TZ_OFFSET, timezone.utc).strftime("%Y-%m-%d")
+
+    workflows = []
+    for k, w in sorted(by_wf.items(), key=lambda x: -x[1]["minutes"]):
+        decided = w["ok"] + w["failed"]
+        workflows.append({
+            "workflow": k, "jobs": w["jobs"],
+            "minutes": round(w["minutes"], 1),
+            "avg_min": round(w["minutes"] / w["jobs"], 2),
+            "median_min": percentile(w["durations"], 50),
+            "p95_min": percentile(w["durations"], 95),
+            # Cancelled/unknown are not failures: excluded from denominator.
+            "success_pct": round(100 * w["ok"] / decided) if decided else None,
+            "ok": w["ok"], "failed": w["failed"], "last": w["last"]})
+
     daily = []
     for i in range(13, -1, -1):
-        d = datetime.fromtimestamp(now - i * 86400 + 12600, timezone.utc).strftime("%Y-%m-%d")
-        e = days.get(d, {"day": d, "jobs": 0, "minutes": 0.0, "ok": 0})
+        d = day_key(now - i * 86400)
+        e = days.get(d, {"day": d, "jobs": 0, "minutes": 0.0, "ok": 0, "failed": 0})
         daily.append({**e, "minutes": round(e["minutes"], 1)})
-    failures = {}
-    for j in rows:
-        if j["result"] != "Succeeded":
-            failures[j["result"]] = failures.get(j["result"], 0) + 1
-    total_min = sum(j["duration_min"] for j in rows)
-    span_min = (now - rows[0]["start"]) / 60 if rows else 0
-    # --- v3 extras ---
-    heat = [[0.0] * 24 for _ in range(7)]  # weekday Mon=0 .. Sun=6, Tehran
-    for j in rows:
-        t = datetime.fromtimestamp(j["start"] + 12600, timezone.utc)
-        heat[t.weekday()][t.hour] += j["duration_min"]
     heat = [[round(v, 1) for v in r] for r in heat]
     cal = []
     for i in range(83, -1, -1):
-        d = datetime.fromtimestamp(now - i * 86400 + 12600, timezone.utc).strftime("%Y-%m-%d")
-        e = days.get(d, {"jobs": 0, "minutes": 0.0, "ok": 0})
+        d = day_key(now - i * 86400)
+        e = days.get(d, {"jobs": 0, "minutes": 0.0, "ok": 0, "failed": 0})
         cal.append({"day": d, "jobs": e["jobs"], "minutes": round(e["minutes"], 1)})
     wf_names = [w["workflow"] for w in workflows[:6]]
     stack = []
     for e in daily:
-        per = {n: 0.0 for n in wf_names}
-        other = 0.0
-        for j in rows:
-            d = datetime.fromtimestamp(j["start"] + 12600, timezone.utc).strftime("%Y-%m-%d")
-            if d == e["day"]:
-                if j["workflow"] in per:
-                    per[j["workflow"]] += j["duration_min"]
-                else:
-                    other += j["duration_min"]
+        per = stack_by_day.get(e["day"], {})
+        other = sum(v for k, v in per.items() if k not in wf_names)
         stack.append({"day": e["day"],
-                      "parts": [round(per[n], 1) for n in wf_names] +
+                      "parts": [round(per.get(n, 0.0), 1) for n in wf_names] +
                                ([round(other, 1)] if other else [])})
+    failures = {}
+    for j in rows:
+        if j["result"] not in ("Succeeded", "Running"):
+            failures[j["result"]] = failures.get(j["result"], 0) + 1
     durs = [j["duration_min"] for j in rows]
     hist = []
     if durs:
-        mx = max(durs)
         edges = [0, 1, 2, 5, 10, 20, 40, 80, 1e9]
         for a, b in zip(edges, edges[1:]):
             hist.append({"label": f"{a}–{b if b < 1e8 else '∞'}",
                          "jobs": sum(a <= v < b for v in durs)})
     hour_tot = [round(sum(heat[d][h] for d in range(7)), 1) for h in range(24)]
-    today = daily[-1]["minutes"] if daily else 0
-    yesterday = daily[-2]["minutes"] if len(daily) > 1 else 0
-    fail24 = sum(1 for j in rows if j["result"] != "Succeeded" and j["start"] > now - 86400)
-    fail_prev = sum(1 for j in rows if j["result"] != "Succeeded"
+    total_min = sum(durs)
+    span_min = (now - rows[0]["start"]) / 60 if rows else 0
+    busy_min = union_busy_minutes(rows)
+    busy_pct = round(min(100.0, 100 * busy_min / span_min), 1) if span_min > 0 else 0
+    fail24 = sum(1 for j in rows if j["result"] == "Failed" and j["start"] > now - 86400)
+    fail_prev = sum(1 for j in rows if j["result"] == "Failed"
                     and now - 172800 < j["start"] <= now - 86400)
+    # Reliability: success over decided jobs, last 7 days vs all time.
+    def success_rate(since):
+        ok = sum(1 for j in rows if j["result"] == "Succeeded" and j["start"] >= since)
+        bad = sum(1 for j in rows if j["result"] == "Failed" and j["start"] >= since)
+        return (round(100 * ok / (ok + bad), 1) if (ok + bad) else None, ok + bad)
+    sr7, sr7n = success_rate(now - 7 * 86400)
+    sr_all, sr_all_n = success_rate(0)
     insights = {
         "busiest_hour": max(range(24), key=lambda h: hour_tot[h]) if any(hour_tot) else None,
         "busiest_hour_min": max(hour_tot) if hour_tot else 0,
-        "today_min": today, "yesterday_min": yesterday,
+        "today_min": daily[-1]["minutes"] if daily else 0,
+        "yesterday_min": daily[-2]["minutes"] if len(daily) > 1 else 0,
         "fail_24h": fail24, "fail_prev_24h": fail_prev,
-        "idle_pct": round(100 - (100 * total_min / span_min if span_min > 0 else 0), 1),
+        "idle_pct": round(100 - busy_pct, 1),
         "jobs_24h": sum(1 for j in rows if j["start"] > now - 86400),
         "min_24h": round(sum(j["duration_min"] for j in rows
                              if j["start"] > now - 86400), 1),
+        "success_7d_pct": sr7, "success_7d_n": sr7n,
+        "success_all_pct": sr_all, "success_all_n": sr_all_n,
+        "eta": eta_for(rows, running),
     }
     return {
         "heatmap": heat, "calendar": cal, "stacked": stack,
@@ -319,145 +704,459 @@ def analytics(c, running):
         "failures": [{"result": k, "jobs": v} for k, v in
                      sorted(failures.items(), key=lambda x: -x[1])],
         "top_longest": sorted(rows, key=lambda j: -j["duration_min"])[:5],
-        "busy_pct": round(100 * total_min / span_min, 1) if span_min > 0 else 0,
+        "busy_pct": busy_pct, "busy_minutes_union": round(busy_min, 1),
         "first_job": rows[0]["start"] if rows else None,
         "last_job": rows[-1] if rows else None,
         "avg_min": round(total_min / len(rows), 2) if rows else 0,
-        "p95_min": p95([j["duration_min"] for j in rows]),
+        "median_min": percentile(durs, 50),
+        "p95_min": percentile(durs, 95),
     }
 
+
 def sync_jobs(c):
-    running = None
+    """Import completed jobs from Worker logs; report running ones.
+    Parsed files are cached by (mtime, size) — a poll no longer re-reads
+    every historical log on every request."""
+    running_jobs = []
     try:
         files = sorted(f for f in os.listdir(DIAG) if f.startswith("Worker_"))
     except Exception:
         files = []
+    seen = set()
+    now = time.time()
     for f in files:
-        j = parse_worker(os.path.join(DIAG, f))
+        path = os.path.join(DIAG, f)
+        seen.add(path)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        cached = _parse_cache.get(path)
+        if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+            j = cached[2]
+        else:
+            j = parse_worker(path)
+            _parse_cache[path] = (st.st_mtime, st.st_size, j)
         if not j:
             continue
         if j["running"]:
-            if time.time() - j["end"] < 900:
-                running = j
+            # A long silent step writes no log lines; trust the file for
+            # 30 min, flag staleness after 15 so the UI can say so.
+            if now - st.st_mtime < 1800:
+                rj = dict(j)
+                rj["end"] = int(now)
+                rj["duration_min"] = round((now - j["start"]) / 60, 2)
+                rj["log_age_s"] = int(now - st.st_mtime)
+                rj["stale"] = now - st.st_mtime > 900
+                running_jobs.append(rj)
             continue
-        c.execute("INSERT OR IGNORE INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        c.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     ON CONFLICT(id) DO UPDATE SET
+                       workflow=excluded.workflow, job=excluded.job,
+                       end=excluded.end, duration_min=excluded.duration_min,
+                       result=excluded.result,
+                       pr_number=COALESCE(excluded.pr_number, jobs.pr_number),
+                       pr_title=CASE WHEN excluded.pr_title != ''
+                                     THEN excluded.pr_title ELSE jobs.pr_title END""",
                   (j["id"], j["workflow"], j["job"], j["repository"], j["run_id"],
                    j["run_number"], j["actor"], j["event"], j["branch"], j["start"],
                    j["end"], j["duration_min"], j["result"],
-                   j.get("pr_number"), j.get("pr_title","")))
-        if j.get("pr_number"):
-            c.execute("UPDATE jobs SET pr_number=?,pr_title=? WHERE id=? AND pr_number IS NULL",
-                      (j["pr_number"], j.get("pr_title",""), j["id"]))
+                   j.get("pr_number"), j.get("pr_title", "")))
+    for path in list(_parse_cache):
+        if path not in seen:
+            del _parse_cache[path]
     c.commit()
+    running_jobs.sort(key=lambda j: j["start"])
     jobs = [dict(r) for r in c.execute(
         "SELECT * FROM jobs ORDER BY start DESC LIMIT 500")]
     tot = c.execute("""SELECT COUNT(*) n, COALESCE(SUM(duration_min),0) mins,
-        SUM(result='Succeeded') ok FROM jobs""").fetchone()
-    return jobs, running, {"jobs": tot["n"], "minutes": round(tot["mins"], 1),
-                           "success": tot["ok"] or 0}
+        SUM(result='Succeeded') ok, SUM(result='Failed') failed FROM jobs""").fetchone()
+    return jobs, (running_jobs[0] if running_jobs else None), running_jobs, {
+        "jobs": tot["n"], "minutes": round(tot["mins"], 1),
+        "success": tot["ok"] or 0, "failed": tot["failed"] or 0}
 
+
+# ------------------------------------------------------------------ github
 _gh_cache = {"t": 0, "v": None}
+_etag_cache = {}   # path -> (etag, data)
+_rate = {}
+
+
 def _gh(path, token):
-    req = urllib.request.Request("https://api.github.com" + path, headers={
-        "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
-        "User-Agent": "runner-status"})
-    with urllib.request.urlopen(req, timeout=3) as r:
-        return json.loads(r.read())
+    """GET with ETag revalidation (304s don't burn rate limit)."""
+    headers = {"Authorization": "Bearer " + token,
+               "Accept": "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28",
+               "User-Agent": "self-runner-manager/" + APP_VERSION}
+    cached = _etag_cache.get(path)
+    if cached:
+        headers["If-None-Match"] = cached[0]
+    req = urllib.request.Request("https://api.github.com" + path, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=4) as r:
+            data = json.loads(r.read())
+            etag = r.headers.get("ETag")
+            if etag:
+                _etag_cache[path] = (etag, data)
+            _rate.update(remaining=r.headers.get("X-RateLimit-Remaining"),
+                         reset=r.headers.get("X-RateLimit-Reset"))
+            return data
+    except urllib.error.HTTPError as e:
+        if e.code == 304 and cached:
+            return cached[1]
+        raise
+
+
+def labels_match(job_labels, runner_labels):
+    """A job can run here iff every label it asks for is on this runner."""
+    if job_labels is None or runner_labels is None:
+        return None
+    return {str(x).lower() for x in job_labels} <= \
+           {str(x).lower() for x in runner_labels}
+
+
+def _run_item(run, repo, now):
+    prs = run.get("pull_requests") or []
+    created = run.get("created_at") or ""
+    wait_min = None
+    try:
+        ts = datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc).timestamp()
+        wait_min = round(max(0.0, (now - ts) / 60), 1)
+    except Exception:
+        pass
+    return {"run_id": run["id"], "run_number": run["run_number"],
+            "workflow": run.get("name", ""), "branch": run.get("head_branch", ""),
+            "event": run.get("event", ""), "status": run.get("status", ""),
+            "title": run.get("display_title", ""),
+            "html_url": run.get("html_url", ""), "repo": repo,
+            "started_at": run.get("run_started_at") or created,
+            "created_at": created, "wait_min": wait_min,
+            "pr_number": prs[0]["number"] if prs else None,
+            "for_this_runner": None, "job_labels": None}
+
 
 def github_live(running):
     now = time.time()
     if _gh_cache["v"] and now - _gh_cache["t"] < 12:
         return _gh_cache["v"]
     out = {"state": "busy" if running else "idle", "source": "local",
-           "queued": [], "current": None, "checked_at": int(now)}
+           "queued": [], "current": None, "checked_at": int(now),
+           "error": None, "runner": None, "rate_limit": None,
+           "queue_for_runner": None}
     try:
         token = read(TOKEN_FILE).strip()
-        res = {}
-        def fetch(k, path):
-            try: res[k] = _gh(path, token)
-            except Exception: res[k] = {}
-        ths = [threading.Thread(target=fetch, args=a) for a in (
-            ("runners",f"/repos/{REPO}/actions/runners?per_page=100"),
-            ("in_progress",f"/repos/{REPO}/actions/runs?status=in_progress&per_page=20"),
-            ("queued",f"/repos/{REPO}/actions/runs?status=queued&per_page=20"))]
-        [t.start() for t in ths]; [t.join(3.5) for t in ths]
-        runners = res.get("runners", {})
-        me = next((r for r in runners.get("runners", [])
-                   if r.get("name") == RUNNER_NAME), None)
-        if me:
-            out["state"] = "offline" if me.get("status") != "online" else \
-                           ("busy" if me.get("busy") else "idle")
-            out["source"] = "github"
-        for status in ("in_progress", "queued"):
-            runs = res.get(status, {})
-            for run in runs.get("workflow_runs", []):
-                prs = run.get("pull_requests") or []
-                item = {"run_id": run["id"], "run_number": run["run_number"],
-                        "workflow": run.get("name",""), "branch": run.get("head_branch",""),
-                        "event": run.get("event",""), "status": run.get("status",""),
-                        "title": run.get("display_title",""),
-                        "html_url": run.get("html_url",""),
-                        "started_at": run.get("run_started_at") or run.get("created_at"),
-                        "pr_number": prs[0]["number"] if prs else None}
-                if status == "queued":
-                    out["queued"].append(item)
-                elif running and str(run["id"]) == str(running.get("run_id")):
-                    out["current"] = item
-        if out["current"] is None and running:
-            out["current"] = {"run_id": running.get("run_id"),
-                "run_number": running.get("run_number"),
-                "workflow": running.get("workflow"), "branch": running.get("branch"),
-                "event": running.get("event"), "status": "in_progress",
-                "title": running.get("pr_title",""),
-                "pr_number": running.get("pr_number"),
-                "html_url": f"https://github.com/{running.get('repository')}/actions/runs/{running.get('run_id')}"}
+        if not token:
+            raise ValueError("empty_token")
     except Exception:
-        pass
+        out["error"] = "no_token"
+        _gh_cache.update(t=now, v=out)
+        return out
+    res, errors = {}, []
+
+    def fetch(k, path):
+        try:
+            res[k] = _gh(path, token)
+        except urllib.error.HTTPError as e:
+            res[k] = {}
+            errors.append(f"http_{e.code}")
+        except Exception:
+            res[k] = {}
+            errors.append("unreachable")
+
+    jobs_spec = []
+    for repo in REPOS:
+        jobs_spec += [(f"runners:{repo}", f"/repos/{repo}/actions/runners?per_page=100"),
+                      (f"in_progress:{repo}",
+                       f"/repos/{repo}/actions/runs?status=in_progress&per_page=20"),
+                      (f"queued:{repo}",
+                       f"/repos/{repo}/actions/runs?status=queued&per_page=20")]
+    ths = [threading.Thread(target=fetch, args=a) for a in jobs_spec]
+    [t.start() for t in ths]
+    [t.join(4.5) for t in ths]
+
+    me, runner_labels = None, None
+    for repo in REPOS:
+        for r in res.get(f"runners:{repo}", {}).get("runners", []):
+            if r.get("name") == RUNNER_NAME:
+                me = r
+                runner_labels = [lb.get("name") for lb in r.get("labels", [])]
+                out["runner"] = {"name": r.get("name"), "os": r.get("os"),
+                                 "status": r.get("status"), "busy": r.get("busy"),
+                                 "labels": runner_labels, "repo": repo}
+    queued, in_progress = [], []
+    for repo in REPOS:
+        for run in res.get(f"queued:{repo}", {}).get("workflow_runs", []):
+            queued.append(_run_item(run, repo, now))
+        for run in res.get(f"in_progress:{repo}", {}).get("workflow_runs", []):
+            in_progress.append(_run_item(run, repo, now))
+    queued.sort(key=lambda x: x["created_at"])
+
+    # Jobs API: which queued runs can actually land on THIS runner, and
+    # what step the current job is on. Bounded fan-out, cached by ETag.
+    def enrich(item, want_steps):
+        try:
+            data = _gh(f"/repos/{item['repo']}/actions/runs/{item['run_id']}"
+                       f"/jobs?per_page=50", token)
+        except Exception:
+            return
+        for job in data.get("jobs", []):
+            if want_steps and job.get("runner_name") == RUNNER_NAME \
+                    and job.get("status") == "in_progress":
+                steps = job.get("steps") or []
+                done = [s for s in steps if s.get("status") == "completed"]
+                cur = next((s for s in steps if s.get("status") == "in_progress"),
+                           None)
+                item["job_name"] = job.get("name")
+                item["job_started_at"] = job.get("started_at")
+                item["steps"] = {"done": len(done), "total": len(steps),
+                                 "current": cur.get("name") if cur else None}
+                item["for_this_runner"] = True
+            if job.get("status") == "queued":
+                m = labels_match(job.get("labels"), runner_labels)
+                if m:
+                    item["for_this_runner"] = True
+                    item["job_labels"] = job.get("labels")
+                elif item["for_this_runner"] is None and m is False:
+                    item["for_this_runner"] = False
+                    item["job_labels"] = job.get("labels")
+
+    enrich_targets = [(q, False) for q in queued[:6]] + \
+                     [(r, True) for r in in_progress[:4]]
+    ths = [threading.Thread(target=enrich, args=a) for a in enrich_targets]
+    [t.start() for t in ths]
+    [t.join(4.5) for t in ths]
+
+    out["queued"] = queued
+    out["queue_for_runner"] = sum(1 for q in queued if q["for_this_runner"])
+    current = next((r for r in in_progress if r.get("for_this_runner")), None)
+    if current is None and running:
+        current = next((r for r in in_progress
+                        if str(r["run_id"]) == str(running.get("run_id"))), None)
+    if current is None and running:
+        current = {"run_id": running.get("run_id"),
+                   "run_number": running.get("run_number"),
+                   "workflow": running.get("workflow"),
+                   "branch": running.get("branch"),
+                   "event": running.get("event"), "status": "in_progress",
+                   "title": running.get("pr_title", ""),
+                   "repo": running.get("repository"),
+                   "pr_number": running.get("pr_number"),
+                   "for_this_runner": True, "steps": None,
+                   "html_url": f"https://github.com/{running.get('repository')}"
+                               f"/actions/runs/{running.get('run_id')}"}
+    out["current"] = current
+    if me:
+        out["state"] = "offline" if me.get("status") != "online" else \
+                       ("busy" if me.get("busy") or running else "idle")
+        out["source"] = "github"
+    elif errors and len(errors) >= len(jobs_spec):
+        out["error"] = errors[0]
+    elif REPOS:
+        out["error"] = "runner_not_found"
+        if not running:
+            out["state"] = "unknown"
+    if errors and out["source"] == "github":
+        out["error"] = "partial:" + errors[0]
+    if _rate.get("remaining") is not None:
+        out["rate_limit"] = {"remaining": int(_rate["remaining"]),
+                             "reset": int(_rate["reset"]) if _rate.get("reset") else None}
+    out["checked_at"] = int(time.time())
     _gh_cache.update(t=now, v=out)
     return out
 
+
+# ------------------------------------------------------------------ health
+def health_and_alerts(m, live, a):
+    """Score 0-100 + structured alerts; the UI renders them bilingually."""
+    score, alerts = 100, []
+
+    def add(sev, code, value, deduct):
+        nonlocal score
+        alerts.append({"severity": sev, "code": code, "value": value})
+        score -= deduct
+
+    if live["state"] == "offline":
+        add("critical", "runner_offline", None, 60)
+    elif live["state"] == "unknown":
+        add("warning", "runner_unknown", live.get("error"), 15)
+    if live.get("error") and live["source"] == "local":
+        add("warning", "github_unreachable", live["error"], 5)
+    if m["disk_pct"] >= 95:
+        add("critical", "disk_critical", m["disk_pct"], 30)
+    elif m["disk_pct"] >= 85:
+        add("warning", "disk_high", m["disk_pct"], 12)
+    ram_pct = 100 * m["ram_used"] / m["ram_total"] if m["ram_total"] else 0
+    if ram_pct >= 95:
+        add("critical", "ram_critical", round(ram_pct), 20)
+    elif ram_pct >= 88:
+        add("warning", "ram_high", round(ram_pct), 8)
+    if m["swap_total"] and m["swap_used"] / m["swap_total"] > 0.5:
+        add("warning", "swap_high",
+            round(100 * m["swap_used"] / m["swap_total"]), 8)
+    cores = m["cpu_cores"] or 1
+    if m["load"][0] > cores * 2:
+        add("warning", "load_high", m["load"][0], 8)
+    if m["projected_30d"] > m["quota_bytes"]:
+        add("warning", "quota_projection",
+            round(100 * m["projected_30d"] / m["quota_bytes"]), 10)
+    long_q = [q for q in live.get("queued", [])
+              if q.get("for_this_runner") and (q.get("wait_min") or 0) > 10]
+    if long_q:
+        add("warning", "queue_wait",
+            max(q["wait_min"] for q in long_q), 6)
+    ins = a["insights"]
+    if ins["fail_24h"] > ins["fail_prev_24h"] and ins["fail_24h"] > 1:
+        add("warning", "failure_spike", ins["fail_24h"], 8)
+    # GitHub saying online/busy proves the listener is up even if /proc
+    # visibility hides it from this user — only alert on local evidence.
+    if live["source"] != "github" and \
+            not any(p["name"] == "listener" for p in m["runner_processes"]):
+        add("critical", "listener_down", None, 40)
+    return max(0, score), alerts
+
+
+def csv_safe(v):
+    """Neutralise spreadsheet formula injection in exports."""
+    s = "" if v is None else str(v)
+    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+
+
+# -------------------------------------------------------------------- http
 BASE = os.path.dirname(os.path.abspath(__file__))
-PAGE = open(os.path.join(BASE, "index.html"), "rb").read()
-STATIC = {"/i18n.js": "i18n.js", "/lang/en.js": "lang/en.js",
-          "/lang/fa.js": "lang/fa.js"}
+
+
+def _load_static():
+    out = {}
+    for url, rel, ctype in (("/", "index.html", "text/html; charset=utf-8"),
+                            ("/index.html", "index.html", "text/html; charset=utf-8"),
+                            ("/i18n.js", "i18n.js", "text/javascript; charset=utf-8"),
+                            ("/lang/en.js", "lang/en.js", "text/javascript; charset=utf-8"),
+                            ("/lang/fa.js", "lang/fa.js", "text/javascript; charset=utf-8")):
+        try:
+            body = open(os.path.join(BASE, rel), "rb").read()
+            out[url] = (body, ctype, '"' + hashlib.sha256(body).hexdigest()[:24] + '"')
+        except OSError:
+            pass
+    return out
+
+
+STATIC = _load_static()
+STARTED_AT = int(time.time())
+
 
 class H(BaseHTTPRequestHandler):
+    server_version = "SelfRunnerManager/" + APP_VERSION
+
     def log_message(self, *a):
         pass
-    def send_body(self, body, ctype, extra=None):
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        for k, v in (extra or {}).items():
+
+    def send_body(self, body, ctype, extra=None, cache="no-store", etag=None,
+                  status=200):
+        if etag and self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            return
+        headers = {"Content-Type": ctype, "Cache-Control": cache,
+                   "X-Content-Type-Options": "nosniff",
+                   "Referrer-Policy": "no-referrer",
+                   "X-Frame-Options": "SAMEORIGIN"}
+        if etag:
+            headers["ETag"] = etag
+        if "gzip" in (self.headers.get("Accept-Encoding") or "") and len(body) > 1024:
+            body = gzip.compress(body, 6)
+            headers["Content-Encoding"] = "gzip"
+            headers["Vary"] = "Accept-Encoding"
+        headers["Content-Length"] = str(len(body))
+        headers.update(extra or {})
+        self.send_response(status)
+        for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_POST(self):
+        self.send_response(405)
+        self.send_header("Allow", "GET, HEAD")
+        self.end_headers()
+
     def do_GET(self):
         global last_req
         last_req = time.time()
         u = urlparse(self.path)
-        if u.path == "/api/status":
+        if u.path == "/healthz":
+            body = json.dumps({"ok": True, "version": APP_VERSION,
+                               "runner": RUNNER_NAME,
+                               "uptime_s": int(time.time()) - STARTED_AT}).encode()
+            self.send_body(body, "application/json; charset=utf-8")
+        elif u.path == "/api/status":
             _r = parse_qs(u.query).get("range", ["86400"])[0]
-            rng = {"1h":3600,"24h":86400,"7d":604800,"14d":1209600,"30d":2592000}.get(_r)
+            rng = {"1h": 3600, "24h": 86400, "7d": 604800, "14d": 1209600,
+                   "30d": 2592000}.get(_r)
             if rng is None:
-                try: rng = int(_r)
-                except ValueError: rng = 86400
-            rng = min(max(rng, 300), 7 * 86400)
+                try:
+                    rng = int(_r)
+                except ValueError:
+                    rng = 86400
+            rng = min(max(rng, 300), SAMPLE_RETENTION_DAYS * 86400)
             with lock:
                 c = db()
-                jobs, running, totals = sync_jobs(c)
+                jobs, running, running_jobs, totals = sync_jobs(c)
+                m = metrics(c)
+                samples = [dict(r) for r in c.execute(
+                    "SELECT * FROM samples WHERE ts>? ORDER BY ts",
+                    (time.time() - rng,))]
+                samples, bucket = downsample(samples)
+                a = analytics(c, running)
+                live = github_live(running)
+                score, alerts = health_and_alerts(m, live, a)
                 body = json.dumps({
-                    "metrics": metrics(c),
-                    "samples": [dict(r) for r in c.execute(
-                        "SELECT * FROM samples WHERE ts>? ORDER BY ts",
-                        (time.time() - rng,))],
-                    "jobs": jobs, "running": running, "totals": totals,
-                    "live": github_live(running),
-                    "analytics": analytics(c, running)},
+                    "metrics": m, "samples": samples, "sample_bucket_s": bucket,
+                    "jobs": jobs, "running": running,
+                    "running_jobs": running_jobs, "totals": totals,
+                    "live": live, "analytics": a,
+                    "health": {"score": score, "alerts": alerts}},
                     ensure_ascii=False).encode()
                 c.close()
             self.send_body(body, "application/json; charset=utf-8")
+        elif u.path == "/api/metrics":
+            with lock:
+                c = db()
+                m = metrics(c)
+                tot = c.execute(
+                    "SELECT COUNT(*) n, COALESCE(SUM(duration_min),0) mins,"
+                    " SUM(result='Succeeded') ok, SUM(result='Failed') bad"
+                    " FROM jobs").fetchone()
+                c.close()
+            lines = [
+                "# HELP runner_cpu_pct CPU percent over the last window",
+                "# TYPE runner_cpu_pct gauge",
+                f"runner_cpu_pct {m['cpu_pct']}",
+                f"runner_ram_used_bytes {m['ram_used']}",
+                f"runner_ram_total_bytes {m['ram_total']}",
+                f"runner_disk_used_bytes {m['disk_used']}",
+                f"runner_disk_avail_bytes {m['disk_avail']}",
+                f"runner_disk_pct {m['disk_pct']}",
+                f"runner_rx_rate_bytes {m['rx_rate']}",
+                f"runner_tx_rate_bytes {m['tx_rate']}",
+                f"runner_rx_total_bytes {m['rx_total']}",
+                f"runner_tx_total_bytes {m['tx_total']}",
+                f"runner_quota_bytes {m['quota_bytes']}",
+                f"runner_load1 {m['load'][0]}",
+                f"runner_jobs_total {tot['n']}",
+                f"runner_job_minutes_total {round(tot['mins'], 1)}",
+                f"runner_jobs_succeeded_total {tot['ok'] or 0}",
+                f"runner_jobs_failed_total {tot['bad'] or 0}",
+                f'runner_up{{version="{APP_VERSION}"}} 1',
+            ]
+            self.send_body(("\n".join(lines) + "\n").encode(),
+                           "text/plain; version=0.0.4; charset=utf-8")
         elif u.path in ("/api/export.csv", "/api/export.json"):
             with lock:
                 c = db(); sync_jobs(c)
@@ -466,9 +1165,11 @@ class H(BaseHTTPRequestHandler):
                 c.close()
             if u.path.endswith(".csv"):
                 buf = io.StringIO()
-                w = csv.DictWriter(buf, fieldnames=list(rows[0].keys())
-                                   if rows else ["id", "workflow", "start"])
-                w.writeheader(); w.writerows(rows)
+                fields = list(rows[0].keys()) if rows else ["id", "workflow", "start"]
+                w = csv.DictWriter(buf, fieldnames=fields)
+                w.writeheader()
+                for r in rows:
+                    w.writerow({k: csv_safe(v) for k, v in r.items()})
                 self.send_body(buf.getvalue().encode(),
                                "text/csv; charset=utf-8",
                                {"Content-Disposition":
@@ -478,19 +1179,21 @@ class H(BaseHTTPRequestHandler):
                                "application/json; charset=utf-8",
                                {"Content-Disposition":
                                 "attachment; filename=runner-jobs.json"})
-        elif u.path in ("/", "/index.html"):
-            self.send_body(PAGE, "text/html; charset=utf-8")
         elif u.path in STATIC:
-            with open(os.path.join(BASE, STATIC[u.path]), "rb") as f:
-                self.send_body(f.read(), "text/javascript; charset=utf-8")
+            body, ctype, etag = STATIC[u.path]
+            self.send_body(body, ctype, cache="public, max-age=300, "
+                           "stale-while-revalidate=86400", etag=etag)
         else:
-            self.send_response(404); self.end_headers()
+            self.send_body(b'{"error":"not_found"}',
+                           "application/json; charset=utf-8", status=404)
+
 
 def idle_watchdog():
     while True:
         time.sleep(10)
         if time.time() - last_req > IDLE_EXIT:
             os._exit(0)
+
 
 if __name__ == "__main__":
     threading.Thread(target=idle_watchdog, daemon=True).start()
@@ -501,4 +1204,5 @@ if __name__ == "__main__":
         srv.server_bind = lambda: None
         srv.serve_forever()
     else:
-        ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()
+        port = int(os.environ.get("RUNNER_PORT", "8080"))
+        ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()

@@ -10,12 +10,21 @@ job analytics and history.
 
 ## Features
 
-- **Live runner banner** — BUSY / IDLE / OFFLINE, current workflow + job,
-  branch, event, start time (Tehran), elapsed timer, queued runs.
+- **Live runner banner** — BUSY / IDLE / OFFLINE / UNKNOWN, current workflow
+  + job, branch, event, start time (Tehran), elapsed timer, queued runs,
+  **current step (x/y) and a median-based ETA** from similar past jobs.
   PR number/title links straight to that PR; run links to the exact run page.
   Historical and longest-job rows link to their PR/run too.
-- **Resources** — CPU / RAM / swap / disk gauges with sparklines, resource
-  history (1h / 24h / 7d), live network rate, disk breakdown treemap.
+- **Resources** — CPU / RAM / swap / disk gauges with sparklines, per-core
+  CPU, runner listener/worker processes, disk I/O, PSI pressure, CPU temp,
+  resource history (1h / 24h / 7d / 30d, gap-aware charts), live network
+  rate, disk breakdown treemap.
+- **Health score + alerts** — offline runner, disk/RAM/swap pressure, load,
+  quota projection, long queue waits and failure spikes, computed
+  server-side and shown bilingually.
+- **Machine-readable** — `/healthz` and Prometheus `/api/metrics` alongside
+  `/api/status`; gzip + ETag on responses; multi-repo support
+  (`RUNNER_REPO=owner/a,owner/b`).
 - **Traffic** — cumulative usage vs quota (default 5 TB / 30 days), daily burn,
   30-day forecast cone, quota run-out estimate.
 - **Job analytics** — per-workflow minutes/average/p95/success, heatmap
@@ -36,6 +45,30 @@ job analytics and history.
 - **Stdlib only** — one Python file (`app.py`), SQLite for history, no
   libraries, no build step. GitHub API responses are cached 12s in-process
   and only fetched while the page is being viewed.
+
+## Accuracy (v2)
+
+Numbers are only useful if they are true, so v2 fixes the quiet lies:
+
+- CPU/network rates state their **measurement window**; the first request
+  after wake-up takes a short real sample instead of reporting 0%.
+- Traffic counts **physical interfaces only** (tunnels/bridges/veth would
+  double-count the same bytes) and survives counter resets per direction.
+- Job minutes are **split across the hours/days they actually ran in**;
+  success % excludes cancelled/unknown from the denominator; busy % is the
+  union of job intervals (never above 100).
+- A queued run is labelled **"for this runner"** only when a queued job's
+  labels are a subset of this runner's labels (GitHub jobs API); queue wait
+  times are shown. When GitHub is unreachable the page says so and marks
+  the data as local-only instead of guessing.
+- Disk % is df-style (reserved blocks excluded); sizes use honest binary
+  units (GiB/TiB — a 5 TB quota displays as 4.5 TiB); the runner version
+  comes from the listener assembly, not the runner name.
+- Worker logs are parsed once and cached by mtime/size; samples are
+  bucket-averaged server-side for long ranges; charts break at sample
+  gaps instead of drawing fake lines across them.
+- Unit tests cover the accuracy logic (`python3 -m unittest discover -s tests`)
+  and CI runs them plus JS syntax and EN/FA key-sync checks.
 
 ## How it works
 

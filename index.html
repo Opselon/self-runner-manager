@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b0f17">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='38' fill='%2334d399'/%3E%3C/svg%3E">
 <title>{{k004}}</title>
 <style>
 :root{--bg:#0b0f17;--card:#121926;--card2:#0f1622;--line:#1e2a3d;--txt:#e8eef7;--mut:#8fa3bd;--acc:#38bdf8;--acc2:#818cf8;--grn:#34d399;--red:#f87171;--amb:#fbbf24;--track:#1a2639;--pill-ok:#064e3b;--pill-fail:#4c1d1d;--pill-run:#453208}
@@ -78,6 +79,14 @@ footer{color:var(--mut);font-size:12px;text-align:center;margin-top:24px;line-he
 .live a{color:var(--acc);text-decoration:none} .live a:hover{text-decoration:underline}
 td a,.insight a,#topLong a{color:var(--acc);text-decoration:none} td a:hover,#topLong a:hover{text-decoration:underline}
 .live .q{font-size:13px;color:var(--mut)}
+#alerts{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+#alerts:empty{display:none}
+.alert{border:1px solid var(--line);border-radius:999px;padding:6px 13px;font-size:12.5px;background:var(--card)}
+.alert.critical{border-color:var(--red);color:var(--red)}
+.alert.warning{border-color:var(--amb);color:var(--amb)}
+.alert.ok{border-color:var(--grn);color:var(--grn)}
+.corebar{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--mut);margin:3px 0;direction:ltr}
+.corebar .bar{flex:1;margin:0;height:6px}
 .live{overflow-wrap:anywhere;max-width:100%} .live a{overflow-wrap:anywhere} .live .ltr{unicode-bidi:isolate} body{overflow-x:hidden}
 html[dir=ltr] th{text-align:left}
 html[dir=ltr] .card h3{padding-left:0;padding-right:96px}
@@ -146,7 +155,7 @@ img,canvas,svg{max-width:100%}
 <body>
 <header id="top">
   <div>
-    <h1><span class="dot" id="dot"></span>{{k005}} <span class="ltr mut" style="font-size:15px">geneva-runner-nse</span></h1>
+    <h1><span class="dot" id="dot"></span>{{k005}} <span class="ltr mut" id="runnerName" style="font-size:15px">…</span></h1>
     <div class="sub" id="sub">{{k006}}</div>
   </div>
   <div style="display:flex;gap:9px;flex-wrap:wrap;align-items:center">
@@ -154,12 +163,15 @@ img,canvas,svg{max-width:100%}
     <span class="badge">{{k008}} <b id="tMin">–</b></span>
     <span class="badge">{{k009}} <b id="tOk">–</b></span>
     <span class="badge">{{k010}} <b id="tBusy">–</b></span>
+    <span class="badge">{{k204}} <b id="tHealth">–</b></span>
+    <span class="badge" id="fresh">–</span>
     <button class="btn" id="langBtn" title="Language / زبان">فارسی</button>
     <button class="btn" id="themeBtn" title="{{k001}}">☀️</button>
   </div>
 </header>
 
 <div class="live" id="live">{{k011}}</div>
+<div id="alerts"></div>
 <div class="gauges" id="gauges"></div>
 <div class="grid" id="cards"></div>
 
@@ -171,6 +183,7 @@ img,canvas,svg{max-width:100%}
     <button class="btn rng" data-r="3600">{{k014}}</button>
     <button class="btn rng on" data-r="86400">{{k015}}</button>
     <button class="btn rng" data-r="604800">{{k016}}</button>
+    <button class="btn rng" data-r="2592000">{{k236}}</button>
     <button class="btn" id="pauseBtn">{{k017}}</button>
   </span>
 </h2>
@@ -265,7 +278,7 @@ img,canvas,svg{max-width:100%}
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const fmtB=b=>{const u=['B','KB','MB','GB','TB'];let i=0;b=+b||0;while(b>=1024&&i<4){b/=1024;i++}return b.toFixed(b>=100?0:1)+' '+u[i]};
+const fmtB=b=>{const u=['B','KiB','MiB','GiB','TiB'];let i=0;b=+b||0;while(b>=1024&&i<4){b/=1024;i++}return b.toFixed(b>=100?0:1)+' '+u[i]};
 const fmtUp=s=>{const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+tr('k086'):'')+h+tr('k087')+m+tr('k088')};
 const pct=(a,b)=>b?Math.min(100,100*a/b):0;
 const faNum=n=>Number(n).toLocaleString(LOCALE);
@@ -319,11 +332,16 @@ function drawResource(d){
   if(s.length<2){emptyMsg(x,W,H,tr('k090'));return}
   const t0=s[0].ts,t1=Math.max(s[s.length-1].ts,t0+1);
   const X=t=>34+(t-t0)/(t1-t0)*(W-42),Y=v=>H-18-Math.min(100,v)/100*(H-30);
+  const gapMax=Math.max(180,(d.sample_bucket_s||20)*3);
+  const segs=[];let seg=[s[0]];
+  for(let i=1;i<s.length;i++){if(s[i].ts-s[i-1].ts>gapMax){segs.push(seg);seg=[]}seg.push(s[i])}
+  segs.push(seg);
   const area=(get,color)=>{const g=x.createLinearGradient(0,0,0,H);
     g.addColorStop(0,color+'66');g.addColorStop(1,color+'00');
-    x.beginPath();s.forEach((p,i)=>i?x.lineTo(X(p.ts),Y(get(p))):x.moveTo(X(p.ts),Y(get(p))));
-    x.strokeStyle=color;x.lineWidth=2.2;x.lineJoin='round';x.stroke();
-    x.lineTo(X(t1),H-18);x.lineTo(X(t0),H-18);x.closePath();x.fillStyle=g;x.fill()};
+    segs.forEach(sg=>{if(sg.length<2)return;
+      x.beginPath();sg.forEach((p,i)=>i?x.lineTo(X(p.ts),Y(get(p))):x.moveTo(X(p.ts),Y(get(p))));
+      x.strokeStyle=color;x.lineWidth=2.2;x.lineJoin='round';x.stroke();
+      x.lineTo(X(sg[sg.length-1].ts),H-18);x.lineTo(X(sg[0].ts),H-18);x.closePath();x.fillStyle=g;x.fill()})};
   area(p=>p.cpu_pct,css('--acc'));area(p=>100*p.ram_used/d.metrics.ram_total,css('--acc2'));
   {const vals=s.map(p=>p.cpu_pct),mu=vals.reduce((a,v)=>a+v,0)/vals.length,
    sd=Math.sqrt(vals.reduce((a,v)=>a+(v-mu)**2,0)/vals.length)||1;
@@ -350,10 +368,14 @@ function drawNet(d){
   const t0=s[0].ts,t1=Math.max(s[s.length-1].ts,t0+1),mid=H/2;
   const X=t=>6+(t-t0)/(t1-t0)*(W-12);
   x.strokeStyle=css('--line');x.beginPath();x.moveTo(0,mid);x.lineTo(W,mid);x.stroke();
+  const gapMax=Math.max(180,(d.sample_bucket_s||20)*3);
   const area=(get,color,dir)=>{const g=x.createLinearGradient(0,dir<0?0:mid,0,dir<0?mid:H);
     g.addColorStop(0,color+'77');g.addColorStop(1,color+'11');
-    x.beginPath();s.forEach((p,i)=>{const px=X(p.ts),py=mid+dir*get(p)/mx*(mid-8);i?x.lineTo(px,py):x.moveTo(px,py)});
-    x.strokeStyle=color;x.lineWidth=2;x.stroke();x.lineTo(X(t1),mid);x.lineTo(X(t0),mid);x.closePath();x.fillStyle=g;x.fill()};
+    let sg=[s[0]];const draw=()=>{if(sg.length<2)return;
+      x.beginPath();sg.forEach((p,i)=>{const px=X(p.ts),py=mid+dir*get(p)/mx*(mid-8);i?x.lineTo(px,py):x.moveTo(px,py)});
+      x.strokeStyle=color;x.lineWidth=2;x.stroke();
+      x.lineTo(X(sg[sg.length-1].ts),mid);x.lineTo(X(sg[0].ts),mid);x.closePath();x.fillStyle=g;x.fill()};
+    for(let i=1;i<s.length;i++){if(s[i].ts-s[i-1].ts>gapMax){draw();sg=[]}sg.push(s[i])}draw()};
   area(p=>p.rx_rate,css('--grn'),-1);area(p=>p.tx_rate,css('--amb'),1);
   x.fillStyle=css('--mut');x.font='10px Tahoma';x.textAlign='left';
   x.fillText(tr('k093')+fmtB(mx)+'/s',8,13);
@@ -365,11 +387,11 @@ function drawNet(d){
 function drawQuota(d){
   const c=$('quota'),[x,W,H]=fit(c);x.clearRect(0,0,W,H);
   const m=d.metrics,now=Date.now()/1000,since=m.traffic_since;
-  const end=since+30*86400,used=m.rx_total+m.tx_total;
+  const end=since+(m.quota_days||30)*86400,used=m.rx_total+m.tx_total;
   const X=t=>40+(t-since)/(end-since)*(W-52),Y=v=>H-20-v/m.quota_bytes*(H-34);
   x.strokeStyle=css('--red');x.setLineDash([5,4]);x.beginPath();
   x.moveTo(40,Y(m.quota_bytes));x.lineTo(W-12,Y(m.quota_bytes));x.stroke();x.setLineDash([]);
-  x.fillStyle=css('--red');x.font='10px Tahoma';x.textAlign='left';x.fillText('5 TB',4,Y(m.quota_bytes)+3);
+  x.fillStyle=css('--red');x.font='10px Tahoma';x.textAlign='left';x.fillText(fmtB(m.quota_bytes),4,Y(m.quota_bytes)+3);
   const s=d.samples.filter(p=>(p.rx_total||0)+(p.tx_total||0)>0);
   const pts=s.length?s.map(p=>({t:p.ts,v:p.rx_total+p.tx_total})):[{t:since,v:0},{t:now,v:used}];
   const g=x.createLinearGradient(0,0,0,H);g.addColorStop(0,css('--acc')+'66');g.addColorStop(1,css('--acc')+'00');
@@ -475,7 +497,7 @@ function drawScatter(a){
   const mx=Math.max(1,...s.map(p=>p.duration_min))*1.15;
   const X=t=>36+(t-t0)/(t1-t0)*(W-48),Y=v=>H-22-v/mx*(H-40);
   const sorted=[...s.map(p=>p.duration_min)].sort((p,q)=>p-q);
-  const p50=sorted[Math.floor(sorted.length/2)],p95=a.p95_min;
+  const p50=a.median_min,p95=a.p95_min;
   [[p50,css('--grn'),'p50'],[p95,css('--amb'),'p95']].forEach(([v,col,lbl])=>{
     x.strokeStyle=col;x.setLineDash([5,4]);x.beginPath();x.moveTo(36,Y(v));x.lineTo(W-12,Y(v));x.stroke();x.setLineDash([]);
     x.fillStyle=col;x.font='10px Tahoma';x.textAlign='left';x.fillText(lbl+' '+v,38,Y(v)-4)});
@@ -498,7 +520,7 @@ function drawGantt(jobs,running){
   let h='';
   for(let i=0;i<=4;i++){const p=i*25;h+=`<div class="gl" style="top:${i*22}px"></div>
     <span class="gt" style="right:${p}%">${new Date((t0+86400*i/4)*1000).toLocaleTimeString(LOCALE,{timeZone:'Asia/Tehran',hour:'2-digit',minute:'2-digit',hour12:false})}</span>`}
-  h+=placed.map(j=>{const r=pct(j.start-t0,86400),w=Math.max(.4,pct(Math.max(j.end,now)-j.start,86400));
+  h+=placed.map(j=>{const r=pct(j.start-t0,86400),w=Math.max(.4,pct((j.result==='Running'?now:j.end)-j.start,86400));
     const col=j.result==='Succeeded'?'var(--grn)':j.result==='Running'?'var(--amb)':'var(--red)';
     return `<div class="gj" title="${esc(j.workflow)} · ${esc(j.job)} · ${j.duration_min} min" style="top:${j.lane*lh+2}px;right:${r}%;width:${w}%;height:${Math.max(8,lh-4)}px;background:${col}"></div>`}).join('');
   $('gantt').innerHTML=h;
@@ -516,14 +538,18 @@ const runLink=j=>j.run_id?`<a class="ltr" target="_blank" rel="noopener" href="h
 function renderLive(d){
   const L=d.live||{},cur=L.current,r=d.running;
   const st=L.state||(r?'busy':'idle');
-  const lbl=st==='busy'?tr('k118'):st==='offline'?tr('k119'):tr('k120');
-  let h=`<div class="state">${lbl} <span class="ltr mut" style="font-size:13px">geneva-runner-nse</span></div>`;
+  const lbl=st==='busy'?tr('k118'):st==='offline'?tr('k119'):st==='unknown'?tr('k210'):tr('k120');
+  let h=`<div class="state">${lbl} <span class="ltr mut" style="font-size:13px">${esc(d.metrics.runner_name||'')}</span></div>`;
   if(r){
     const since=new Date(r.start*1000).toLocaleString(LOCALE,{timeZone:'Asia/Tehran',hour12:false});
     h+=`${tr('k121')}${esc(r.workflow)}${tr('k122')}${esc(r.job)}</span> · <span id="elapsed" class="ltr"></span><br>`+
       (r.pr_number?prLink(r.repository,r.pr_number,r.pr_title)+'<br>':'')+
       `<span class="ltr mut">${esc(r.repository)} · ${esc(r.branch)} · ${esc(r.event)}</span> · ${runLink(r)}<br>`+
       `${tr('k123')}${since}${tr('k124')}`;
+    const eta=d.analytics.insights.eta;
+    if(eta)h+=`<div>${eta.over_expected?tr('k216')+faNum(eta.expected_min)+tr('k217'):tr('k211')+faNum(eta.remaining_min)+tr('k212')+faNum(eta.based_on)+tr('k213')+tr('k214')+faNum(eta.p95_min)+tr('k215')}</div>`;
+    if(cur&&cur.steps)h+=`<div>${tr('k218')}${faNum(cur.steps.done)}${tr('k219')}${faNum(cur.steps.total)}${cur.steps.current?' · '+tr('k243')+'<b>'+esc(cur.steps.current)+'</b>':''}</div>`;
+    if(r.stale)h+=`<div class="mut">${tr('k248')}${faNum(r.log_age_s)}${tr('k209')}</div>`;
   }else if(cur){
     h+=`<div>${esc(cur.workflow)} · ${cur.pr_number?prLink('Opselon/NSE-Platform',cur.pr_number,cur.title):esc(cur.title||'')} · <a class="ltr" target="_blank" rel="noopener" href="${esc(cur.html_url)}">run #${esc(cur.run_number)}</a></div>`;
   }else{
@@ -531,8 +557,17 @@ function renderLive(d){
     h+=`${tr('k126')}${last?tr('k125')+new Date(last.start*1000).toLocaleString(LOCALE,{timeZone:'Asia/Tehran',hour12:false}):''}</div>`;
   }
   const q=L.queued||[];
-  h+=`${tr('k127')}${faNum(q.length)}${tr('k128')}`+(q.length?'<br>'+q.map(x=>
-    `⏳ ${esc(x.workflow)} · ${x.pr_number?prLink('Opselon/NSE-Platform',x.pr_number,x.title):esc(x.title||'')} · <a class="ltr" target="_blank" rel="noopener" href="${esc(x.html_url)}">run #${esc(x.run_number)}</a> <span class="ltr mut">${esc(x.branch)}</span>`).join('<br>'):'')+'</div>';
+  h+=`${tr('k127')}${faNum(q.length)}${tr('k128')}`+
+    (L.queue_for_runner!=null&&q.length?` · ${tr('k224')}${faNum(L.queue_for_runner)}${tr('k225')}${faNum(q.length)}`:'')+
+    (q.length?'<br>'+q.map(x=>
+    `⏳ ${esc(x.workflow)} · ${x.pr_number?prLink(x.repo||'Opselon/NSE-Platform',x.pr_number,x.title):esc(x.title||'')} · <a class="ltr" target="_blank" rel="noopener" href="${esc(x.html_url)}">run #${esc(x.run_number)}</a> <span class="ltr mut">${esc(x.branch)}</span>`+
+    (x.wait_min!=null?` · ${tr('k220')}${faNum(x.wait_min)}${tr('k221')}`:'')+
+    (x.for_this_runner===true?` · <b>${tr('k222')}</b>`:x.for_this_runner===false?` · <span class="mut">${tr('k223')}</span>`:'')).join('<br>'):'')+'</div>';
+  const age=L.checked_at?Math.max(0,Math.round(Date.now()/1000-L.checked_at)):null;
+  h+=`<div class="q">${tr('k205')}${L.source==='github'?tr('k206'):tr('k207')}`+
+    (age!=null?` · ${tr('k208')}${faNum(age)}${tr('k209')}`:'')+
+    (L.runner&&L.runner.labels?` · ${tr('k239')}<span class="ltr">${esc(L.runner.labels.join(', '))}</span>`:'')+
+    (L.rate_limit?` · ${tr('k240')}${faNum(L.rate_limit.remaining)}`:'')+'</div>';
   const el=$('live');el.className='live '+st;el.innerHTML=h;
 }
 function renderJobs(d){
@@ -567,6 +602,7 @@ function renderInsights(d){
     `${tr('k145')}${faNum(i.idle_pct)}${tr('k146')}`,
     m.quota_days_left!=null?`${tr('k150')}${m.quota_days_left>90?tr('k147'):`${tr('k148')}${faNum(Math.round(m.quota_days_left))}${tr('k149')}`}`:tr('k151'),
     d.running?`${tr('k152')}${esc(d.running.workflow)}${tr('k153')}`:tr('k154'),
+    i.success_7d_pct!=null?`${tr('k237')}<b>${faNum(i.success_7d_pct)}${tr('k177')}</b> (${faNum(i.success_7d_n)}${tr('k068')})`:tr('k237')+'–',
   ];
   $('insights').innerHTML=cards.map(t=>`<div class="insight">${t}</div>`).join('');
 }
@@ -596,13 +632,14 @@ function drawSankey(d){
     x.lineTo(b.x+64,b.y+b._u+h2);
     x.bezierCurveTo(b.x+64,b.y+b._u+h2,a.x-46,a.y+a._u+h1,a.x,a.y+a._u+h1);
     x.closePath();x.fillStyle=color+'55';x.fill();a._u+=h1;b._u+=h2};
+  const rw={},wr={};
+  jobs.forEach(j=>{const a=j.repository+'\0'+j.workflow;rw[a]=(rw[a]||0)+j.duration_min;
+    const b=j.workflow+'\0'+(j.result==='Succeeded');wr[b]=(wr[b]||0)+j.duration_min});
   pos[0].forEach((r,i)=>pos[1].forEach((w,k)=>{
-    const v=jobs.filter(j=>j.repository===r.n&&j.workflow===w.n).reduce((s,j)=>s+j.duration_min,0);
-    flow(r,w,v,PALETTE[k%PALETTE.length])}));
+    flow(r,w,rw[r.n+'\0'+w.n]||0,PALETTE[k%PALETTE.length])}));
   pos[1].forEach((w,k)=>pos[2].forEach(r=>{
     const ok=r.n===tr('k032');
-    const v=jobs.filter(j=>j.workflow===w.n&&(j.result==='Succeeded')===ok).reduce((s,j)=>s+j.duration_min,0);
-    flow(w,r,v,ok?css('--grn'):css('--red'))}));
+    flow(w,r,wr[w.n+'\0'+ok]||0,ok?css('--grn'):css('--red'))}));
   x.font='11px Tahoma';
   pos.forEach((col,ci)=>col.forEach((o,i)=>{x.fillStyle=ci===2?(o.n===tr('k032')?css('--grn'):css('--red')):PALETTE[i%PALETTE.length];
     x.beginPath();x.roundRect(o.x,o.y,64,o.h,4);x.fill();
@@ -649,8 +686,8 @@ function drawRadar(d){
   axes.forEach((lbl,i)=>{const a=-Math.PI/2+i*Math.PI/2;
     x.fillStyle=css('--mut');x.textAlign='center';
     x.fillText(lbl,cx+Math.cos(a)*(R+18),cy+Math.sin(a)*(R+14)+4)});
-  wfs.forEach((w,k)=>{const vals=[w.minutes/maxMin,w.success_pct/100,
-      minAvg/Math.max(w.avg_min,.01),w.jobs/maxJobs];
+  wfs.forEach((w,k)=>{const vals=[w.minutes/maxMin,(w.success_pct??0)/100,
+      minAvg/Math.max(w.avg_min,.01),Math.exp(-(now-w.last)/86400/7)];
     x.beginPath();vals.forEach((v,i)=>{const a=-Math.PI/2+i*Math.PI/2,
       px=cx+Math.cos(a)*R*Math.max(.04,v)*animT,py=cy+Math.sin(a)*R*Math.max(.04,v)*animT;
       i?x.lineTo(px,py):x.moveTo(px,py)});x.closePath();
@@ -666,7 +703,7 @@ function drawBox(d){
   const all=Object.values(groups).flat(),mx=Math.max(...all,1)*1.15;
   const X=v=>44+v/mx*(W-64),rh=(H-30)/names.length;
   x.font='11px Tahoma';
-  names.forEach((n,i)=>{const v=[...groups[n]].sort((a,b)=>a-b),q=p=>v[Math.min(v.length-1,Math.floor(p*v.length))];
+  names.forEach((n,i)=>{const v=[...groups[n]].sort((a,b)=>a-b),q=p=>{const i=(v.length-1)*p,lo=Math.floor(i);return v[lo]+(v[Math.min(v.length-1,lo+1)]-v[lo])*(i-lo)};
     const y=18+i*rh+rh/2,col=PALETTE[i%PALETTE.length];
     x.strokeStyle=col;x.lineWidth=2;
     x.beginPath();x.moveTo(X(v[0]),y);x.lineTo(X(v[v.length-1]),y);x.stroke();
@@ -760,9 +797,11 @@ function drawTvY(d){
 }
 function drawCorr(d){
   const c=$('corr'),[x,W,H]=fit(c);x.clearRect(0,0,W,H);
-  const pts=d.jobs.map(j=>{const s=d.samples.filter(p=>p.ts>=j.start&&p.ts<=j.end);
-    return s.length?{cpu:s.reduce((a,p)=>a+p.cpu_pct,0)/s.length,dur:j.duration_min,wf:j.workflow}:null})
-    .filter(Boolean);
+  const pts=[];{const sm=d.samples;let lo=0;
+    [...d.jobs].sort((a,b)=>a.start-b.start).forEach(j=>{
+      while(lo<sm.length&&sm[lo].ts<j.start)lo++;
+      let sum=0,n=0;for(let i=lo;i<sm.length&&sm[i].ts<=j.end;i++){sum+=sm[i].cpu_pct;n++}
+      if(n)pts.push({cpu:sum/n,dur:j.duration_min,wf:j.workflow})})}
   if(pts.length<2){emptyMsg(x,W,H,tr('k166'));return}
   const mx=Math.max(...pts.map(p=>p.dur),1)*1.15;
   const X=v=>38+v/100*(W-54),Y=v=>H-22-v/mx*(H-42);
@@ -812,17 +851,19 @@ function render(d){
   runningSince=d.running?d.running.start:null;
   $('dot').className='dot'+(d.running?' busy':'');
   const lastTxt=a.last_job?`${tr('k172')}${new Date(a.last_job.start*1000).toLocaleString(LOCALE,{timeZone:'Asia/Tehran',hour12:false})}`:'';
-  $('sub').innerHTML=`${esc(m.hostname)} · 200.234.101.211${m.runner_version?tr('k173')+esc(m.runner_version):''}${tr('k174')}${fmtUp(m.uptime_s)}<br>`+
+  $('runnerName').textContent=m.runner_name||'';
+  $('sub').innerHTML=`${esc(m.hostname)}${m.runner_version?tr('k173')+esc(m.runner_version):''}${tr('k174')}${fmtUp(m.uptime_s)} · CPU ${tr('k241')}${faNum(m.cpu_window_s)}${tr('k242')}<br>`+
     (d.running?`${tr('k175')}${esc(d.running.workflow)}</b>`:tr('k176'))+esc(lastTxt);
   $('tJobs').textContent=faNum(t.jobs);$('tMin').textContent=faNum(t.minutes);
-  $('tOk').textContent=t.jobs?faNum(Math.round(100*t.success/t.jobs))+tr('k177'):'–';
+  $('tOk').textContent=(t.success+t.failed)?faNum(Math.round(100*t.success/(t.success+t.failed)))+tr('k177'):'–';
+  $('tHealth').textContent=d.health?faNum(d.health.score):'–';
   $('tBusy').textContent=faNum(a.busy_pct)+tr('k177');
   const traf=m.rx_total+m.tx_total;
   $('gauges').innerHTML=
     gauge('CPU',m.cpu_pct,`${m.cpu_cores}${tr('k178')}${m.load[0]}`,css('--acc'),'cpu')+
     gauge('RAM',pct(m.ram_used,m.ram_total),`${fmtB(m.ram_used)}${tr('k129')}${fmtB(m.ram_total)}`,css('--acc2'),'ram')+
-    gauge(tr('k179'),pct(m.disk_used,m.disk_total),`${fmtB(m.disk_total-m.disk_used)}${tr('k180')}`,css('--grn'),'disk')+
-    gauge(tr('k181'),pct(traf,m.quota_bytes),`${fmtB(traf)}${tr('k182')}`,css('--amb'),'traf');
+    gauge(tr('k179'),m.disk_pct,`${fmtB(m.disk_avail)}${tr('k180')}`,css('--grn'),'disk')+
+    gauge(tr('k181'),pct(traf,m.quota_bytes),`${fmtB(traf)} / ${fmtB(m.quota_bytes)}`,css('--amb'),'traf');
   const s=d.samples;
   document.querySelectorAll('.spark').forEach(c=>{
     const k=c.dataset.spark;
@@ -833,8 +874,19 @@ function render(d){
   $('cards').innerHTML=
     card(tr('k189'),fmtB(m.burn_bytes_day),tr('k190'),pct(m.projected_30d,m.quota_bytes),esc(fc))+
     card(tr('k191'),'↓ '+fmtB(m.rx_rate)+'/s','',null,`↑ ${fmtB(m.tx_rate)}${tr('k192')}${fmtB(m.rx_total)} ↑ ${fmtB(m.tx_total)}`)+
-    card(tr('k193'),a.avg_min,tr('k069'),null,`p95 = ${a.p95_min}${tr('k088')}`)+
-    card(tr('k194'),d.running?tr('k195'):tr('k196'),'',null,a.failures.length?tr('k197')+a.failures.map(f=>`${esc(f.result)} ×${f.jobs}`).join(' · '):tr('k198'));
+    card(tr('k193'),a.avg_min,tr('k069'),null,`${tr('k246')}${a.median_min} · p95 = ${a.p95_min}${tr('k088')}`)+
+    card(tr('k194'),d.health?d.health.score:'–','/ 100',d.health?d.health.score:null,
+      (d.running?tr('k195'):tr('k196'))+' · '+(a.failures.length?tr('k197')+a.failures.map(f=>`${esc(f.result)} ×${f.jobs}`).join(' · '):tr('k198')))+
+    `<div class="card"><h3>${tr('k226')}${m.cpu_temp_c?' · '+tr('k234')+faNum(m.cpu_temp_c)+'°C':''}</h3>`+
+      (m.cpu_per_core||[]).map((v,i)=>`<div class="corebar"><span>cpu${i}</span><span class="bar"><i style="width:${v}%"></i></span><span>${v}%</span></div>`).join('')+
+      `<div class="note">${tr('k227')}: `+(m.runner_processes||[]).map(p=>
+        `${tr(p.name==='listener'?'k228':'k229')} ${fmtB(p.rss_bytes)}${p.cpu_pct!=null?' · '+p.cpu_pct+'%':''}`).join(' · ')+
+      `<br>${tr('k230')}: ${tr('k231')}${fmtB(m.disk_read_rate)}/s${tr('k232')}${fmtB(m.disk_write_rate)}/s`+
+      (m.pressure&&m.pressure.cpu_some_avg60!=null?`<br>${tr('k233')}: CPU ${m.pressure.cpu_some_avg60}% · IO ${m.pressure.io_some_avg60??'–'}% · RAM ${m.pressure.memory_some_avg60??'–'}%`:'')+
+      `</div></div>`;
+  $('alerts').innerHTML=(d.health&&d.health.alerts.length)
+    ? d.health.alerts.map(al=>`<span class="alert ${al.severity}">${esc(tr('alert_'+al.code).replace('{v}',al.value??''))}</span>`).join('')
+    : `<span class="alert ok">${tr('k245')}</span>`;
   renderLive(d);renderInsights(d);renderWave4(d);
   drawResource(d);drawNet(d);drawQuota(d);drawHeat(a);drawCal(a);
   const sel=$('fWf'),cur=sel.value;
@@ -842,32 +894,43 @@ function render(d){
   renderJobs(d);
   $('wfRows').innerHTML=a.workflows.map(w=>`<tr><td><b>${esc(w.workflow)}</b></td>
     <td>${faNum(w.jobs)}</td><td class="ltr">${w.minutes} min</td><td class="ltr">${w.avg_min} min</td>
-    <td class="ltr">${w.p95_min} min</td><td>${faNum(w.success_pct)}${tr('k200')}${new Date(w.last*1000).toLocaleString(LOCALE,{timeZone:'Asia/Tehran',hour12:false})}</td></tr>`).join('')
+    <td class="ltr">${w.p95_min} min</td><td>${w.success_pct==null?'–':faNum(w.success_pct)}${tr('k200')}${new Date(w.last*1000).toLocaleString(LOCALE,{timeZone:'Asia/Tehran',hour12:false})}</td></tr>`).join('')
     ||tr('k201');
   $('topLong').innerHTML=a.top_longest.map((j,i)=>`${faNum(i+1)}. <b style="color:var(--txt)">${esc(j.workflow)}</b> · ${esc(j.job)} ${j.pr_number?prLink(j.repository,j.pr_number,''):''} ${runLink(j)} — <span class="ltr">${j.duration_min} min</span> <span class="pill ${j.result==='Succeeded'?'ok':'fail'}">${j.result==='Succeeded'?tr('k032'):esc(j.result)}</span>`).join('<br>')
     ||tr('k116');
   const dmax=Math.max(1,...m.disk_breakdown.map(x=>x.bytes));
   $('diskRows').innerHTML=m.disk_breakdown.map(x=>`<div class="drow"><span class="dl">${esc(tr('disk_'+x.label)!=='disk_'+x.label?tr('disk_'+x.label):x.label)}</span>
-    <span class="bar"><i style="width:${pct(x.bytes,dmax)}%"></i></span><span class="dv">${fmtB(x.bytes)}</span></div>`).join('');
+    <span class="bar"><i style="width:${pct(x.bytes,dmax)}%"></i></span><span class="dv">${fmtB(x.bytes)}${x.truncated?' '+tr('k238'):''}</span></div>`).join('');
   tickElapsed();
 }
 function tickElapsed(){
+  const f=$('fresh');
+  if(f&&_lastOk){const age=Math.round((Date.now()-_lastOk)/1000);
+    f.textContent=age>15?tr('k235')+faNum(age)+tr('k209'):tr('k247');
+    f.style.color=age>15?'var(--amb)':''}
   const e=$('elapsed');if(!e||!runningSince)return;
   const s=Math.max(0,Math.floor(Date.now()/1000-runningSince));
   e.textContent=`${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}${tr('k202')}`;
 }
 setInterval(tickElapsed,1000);
+let _inflight=false,_lastOk=0,_fails=0;
 async function tick(){
-  if(paused&&lastData)return;
-  try{const d=await (await fetch('/api/status?range='+range)).json();
+  if((paused&&lastData)||_inflight||document.hidden)return;
+  _inflight=true;
+  try{const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),12000);
+    const r=await fetch('/api/status?range='+range,{signal:ctl.signal});
+    clearTimeout(to);if(!r.ok)throw new Error(r.status);
+    const d=await r.json();_lastOk=Date.now();_fails=0;
     livePts.push({t:Date.now(),cpu:d.metrics.cpu_pct});if(livePts.length>120)livePts.shift();
     render(d)}
-  catch(e){$('sub').textContent=tr('k203')}
+  catch(e){_fails++;if(!lastData)$('sub').textContent=tr('k203')}
+  finally{_inflight=false}
 }
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()});
 requestAnimationFrame(()=>{animT=0;const t0=performance.now();
   const step=t=>{animT=Math.min(1,(t-t0)/700);if(lastData&&animT<1)render(lastData);
     if(animT<1)requestAnimationFrame(step);else{animT=1;if(lastData)render(lastData)}};requestAnimationFrame(step)});
-tick();setInterval(tick,5000);
+tick();setInterval(()=>{if(_fails&&Date.now()-_lastOk<Math.min(60000,5000*2**_fails))return;tick()},5000);
 let _rz;addEventListener('resize',()=>{clearTimeout(_rz);_rz=setTimeout(()=>{if(lastData)render(lastData)},180)});addEventListener('orientationchange',()=>setTimeout(()=>{if(lastData)render(lastData)},250));
 </script>
 </body>

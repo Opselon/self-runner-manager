@@ -7,6 +7,14 @@ ExecStart=/usr/bin/python3 /opt/runner-status/app.py
 User=runner-status
 SupplementaryGroups=github-runner
 Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/runner-status
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
 # Optional overrides (see config.example.env):
 # EnvironmentFile=/etc/runner-status/config.env
 [Install]
