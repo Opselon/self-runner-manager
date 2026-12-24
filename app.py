@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "3.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -53,6 +53,12 @@ TZ_OFFSET = TZ_OFFSET_MIN * 60
 NET_IFACES = [s.strip() for s in
               os.environ.get("RUNNER_NET_IFACES", "").split(",") if s.strip()]
 SAMPLE_RETENTION_DAYS = int(os.environ.get("RUNNER_SAMPLE_RETENTION_DAYS", "30"))
+# GitHub-hosted equivalent cost estimate (USD/min, 2-core Linux list price
+# ballpark). It is an estimate for savings context, never billing truth.
+COST_PER_MIN = float(os.environ.get("RUNNER_COST_PER_MIN_USD", "0.008"))
+# Optional: when this file exists, export/metrics/backup need its token
+# (X-Auth-Token header or ?token=). Unset = previous open behaviour.
+AUTH_TOKEN_FILE = os.environ.get("RUNNER_AUTH_TOKEN_FILE", "")
 
 last_req = time.time()
 prev = {}
@@ -77,7 +83,7 @@ def db():
           id TEXT PRIMARY KEY, workflow TEXT, job TEXT, repository TEXT,
           run_id TEXT, run_number TEXT, actor TEXT, event TEXT, branch TEXT,
           start INTEGER, end INTEGER, duration_min REAL, result TEXT,
-          pr_number INTEGER, pr_title TEXT);
+          pr_number INTEGER, pr_title TEXT, error_hint TEXT);
         CREATE TABLE IF NOT EXISTS samples(
           ts INTEGER, cpu_pct REAL, ram_used INTEGER, rx_rate INTEGER,
           tx_rate INTEGER, rx_total INTEGER DEFAULT 0,
@@ -87,7 +93,8 @@ def db():
         CREATE INDEX IF NOT EXISTS idx_jobs_start ON jobs(start);""")
         # Migrate pre-v2 databases in place.
         jcols = [r[1] for r in c.execute("PRAGMA table_info(jobs)")]
-        for col, typ in (("pr_number", "INTEGER"), ("pr_title", "TEXT")):
+        for col, typ in (("pr_number", "INTEGER"), ("pr_title", "TEXT"),
+                         ("error_hint", "TEXT")):
             if col not in jcols:
                 c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
         cols = [r[1] for r in c.execute("PRAGMA table_info(samples)")]
@@ -106,9 +113,10 @@ def read(p):
 
 # ------------------------------------------------------------------ system
 def cpu_times():
-    """(total, idle, [(total, idle) per core]) from /proc/stat."""
+    """(total, idle, [(total, idle) per core], {iowait, steal}) /proc/stat."""
     total = idle = 0
     cores = []
+    extra = {"iowait": 0, "steal": 0}
     for line in read("/proc/stat").splitlines():
         parts = line.split()
         if not parts or not parts[0].startswith("cpu"):
@@ -117,9 +125,10 @@ def cpu_times():
         t, i = sum(p), p[3] + p[4]  # idle + iowait
         if parts[0] == "cpu":
             total, idle = t, i
+            extra = {"iowait": p[4], "steal": p[7] if len(p) > 7 else 0}
         else:
             cores.append((t, i))
-    return total, idle, cores
+    return total, idle, cores, extra
 
 
 _VIRTUAL_PREFIXES = ("lo", "docker", "veth", "br-", "virbr", "wg", "awg",
@@ -138,8 +147,8 @@ def is_physical_iface(name):
 
 
 def net():
-    rx = tx = 0
-    ifaces = []
+    rx = tx = errs = drops = 0
+    ifaces, detail = [], {}
     for line in read("/proc/net/dev").splitlines()[2:]:
         name, rest = line.split(":", 1)
         n = name.strip()
@@ -147,8 +156,11 @@ def net():
             continue
         f = rest.split()
         rx += int(f[0]); tx += int(f[8])
+        errs += int(f[2]) + int(f[10])
+        drops += int(f[3]) + int(f[11])
         ifaces.append(n)
-    return rx, tx, ifaces
+        detail[n] = (int(f[0]), int(f[8]))
+    return rx, tx, ifaces, {"errors": errs, "drops": drops, "detail": detail}
 
 
 def counter_delta(new, old):
@@ -330,22 +342,23 @@ def runner_identity():
 
 def metrics(c):
     now = time.time()
-    total, idle, cores = cpu_times()
-    rx, tx, ifaces = net()
+    total, idle, cores, cextra = cpu_times()
+    rx, tx, ifaces, ndetail = net()
     dio_r, dio_w = disk_io()
     # First request after wake-up (or a long gap): take a short real
     # sample so CPU/network are measured, never a fabricated zero.
     if not prev or now - prev.get("t", 0) > 60:
         time.sleep(0.25)
-        total, idle, cores = cpu_times()
-        rx, tx, ifaces = net()
+        total, idle, cores, cextra = cpu_times()
+        rx, tx, ifaces, ndetail = net()
         dio_r, dio_w = disk_io()
         prev.update(t=time.time(), total=total, idle=idle, cores=cores,
+                    cextra=cextra, ndetail=ndetail,
                     rx=rx, tx=tx, dio_r=dio_r, dio_w=dio_w)
         now = time.time()
         time.sleep(0.25)
-        total, idle, cores = cpu_times()
-        rx, tx, ifaces = net()
+        total, idle, cores, cextra = cpu_times()
+        rx, tx, ifaces, ndetail = net()
         dio_r, dio_w = disk_io()
         now = time.time()
     dt = now - prev["t"]
@@ -363,8 +376,19 @@ def metrics(c):
                               100.0 * (1 - (i1 - i0) / dd))), 1) if dd > 0 else 0.0)
     dio_rd = counter_delta(dio_r, prev.get("dio_r")) / dt if dt > 0.05 else 0
     dio_wr = counter_delta(dio_w, prev.get("dio_w")) / dt if dt > 0.05 else 0
-    prev.update(t=now, total=total, idle=idle, cores=cores, rx=rx, tx=tx,
-                dio_r=dio_r, dio_w=dio_w)
+    steal_pct = iowait_pct = 0.0
+    _dtot = total - prev["total"]
+    if _dtot > 0 and prev.get("cextra"):
+        steal_pct = round(100.0 * (cextra["steal"] - prev["cextra"]["steal"]) / _dtot, 1)
+        iowait_pct = round(100.0 * (cextra["iowait"] - prev["cextra"]["iowait"]) / _dtot, 1)
+    iface_rates = []
+    for _n, (_rx, _tx) in ndetail["detail"].items():
+        _p = (prev.get("ndetail") or {}).get("detail", {}).get(_n)
+        iface_rates.append({"name": _n,
+                            "rx_rate": int(counter_delta(_rx, _p[0]) / dt) if _p and dt > 0.05 else 0,
+                            "tx_rate": int(counter_delta(_tx, _p[1]) / dt) if _p and dt > 0.05 else 0})
+    prev.update(t=now, total=total, idle=idle, cores=cores, cextra=cextra,
+                ndetail=ndetail, rx=rx, tx=tx, dio_r=dio_r, dio_w=dio_w)
 
     row = c.execute("SELECT v FROM kv WHERE k='traffic'").fetchone()
     tr = json.loads(row["v"]) if row else {"rx": 0, "tx": 0, "lrx": None, "ltx": None}
@@ -399,6 +423,7 @@ def metrics(c):
          "cpu_pct": round(max(0.0, min(100.0, cpu)), 1),
          "cpu_per_core": per_core,
          "cpu_window_s": round(dt, 2),
+         "cpu_steal_pct": steal_pct, "cpu_iowait_pct": iowait_pct,
          "cpu_cores": os.cpu_count(),
          "cpu_temp_c": cpu_temp_c(),
          "load": [float(x) for x in read("/proc/loadavg").split()[:3]],
@@ -406,13 +431,18 @@ def metrics(c):
          "ram_total": mem["MemTotal"],
          "ram_used": mem["MemTotal"] - mem["MemAvailable"],
          "ram_available": mem["MemAvailable"],
+         "ram_cached": mem.get("Cached", 0) + mem.get("Buffers", 0),
          "swap_total": mem.get("SwapTotal", 0),
          "swap_used": mem.get("SwapTotal", 0) - mem.get("SwapFree", 0),
          "disk_total": disk_total, "disk_used": disk_used,
+         "inode_pct": round(100.0 * (st.f_files - st.f_favail) / st.f_files, 1)
+                      if st.f_files else None,
          "disk_avail": disk_avail, "disk_pct": disk_pct,
          "disk_read_rate": int(dio_rd), "disk_write_rate": int(dio_wr),
          "rx_rate": int(rxr), "tx_rate": int(txr),
-         "net_ifaces": ifaces,
+         "net_ifaces": ifaces, "net_iface_rates": iface_rates,
+         "net_errors_total": ndetail["errors"],
+         "net_drops_total": ndetail["drops"],
          "rx_total": tr["rx"], "tx_total": tr["tx"], "quota_bytes": QUOTA,
          "quota_days": QUOTA_DAYS,
          "traffic_since": tr["since"],
@@ -479,6 +509,43 @@ def _unesc(v):
         return v
 
 
+_FAIL_RULES = (
+    ("timeout", ("timed out", "timeout", "deadline exceeded")),
+    ("cancelled", ("cancelled", "canceled", "operation was canceled")),
+    ("disk", ("no space left", "disk quota", "enospc")),
+    ("network", ("connection reset", "connection refused", "dns",
+                 "network is unreachable", "could not resolve", "502", "503")),
+    ("permission", ("permission denied", "unauthorized", "403", "401")),
+    ("test", ("test failed", "tests failed", "assertion", "failures:")),
+    ("build", ("error[", "cannot find", "compilation", "build failed",
+               "linker", "syntax error")),
+    ("dependency", ("failed to fetch", "could not download", "404",
+                    "no matching distribution", "lock file")),
+)
+
+
+def classify_failure(result, hint):
+    """Coarse, honest failure bucket from the result + first error line."""
+    if result == "Cancelled":
+        return "cancelled"
+    h = (hint or "").lower()
+    for cat, needles in _FAIL_RULES:
+        if any(n in h for n in needles):
+            return cat
+    return "unknown"
+
+
+def extract_error_hint(text):
+    m = re.search(r"##\[error\](.+)", text)
+    if not m:
+        lines = [ln for ln in text.splitlines() if "error" in ln.lower()]
+        m = re.search(r"(.+)", lines[-1]) if lines else None
+    if not m:
+        return ""
+    hint = TS.sub("", m.group(1)).strip(" ]")
+    return hint[:220]
+
+
 def parse_worker_text(text, filename):
     ctx = {}
     for k, v in KV.findall(text):
@@ -507,6 +574,7 @@ def parse_worker_text(text, filename):
             "result": m.group(1) if m else ("Running" if not done else "Unknown"),
             "pr_number": int(prm.group(1)) if prm else None,
             "pr_title": _unesc(prt.group(1)) if prt and prm else "",
+            "error_hint": extract_error_hint(text) if done else "",
             "running": not done}
 
 
@@ -623,7 +691,20 @@ def analytics(c, running):
     workflows = []
     for k, w in sorted(by_wf.items(), key=lambda x: -x[1]["minutes"]):
         decided = w["ok"] + w["failed"]
+        recent = [j["duration_min"] for j in rows if j["workflow"] == k
+                  and j["start"] >= now - 7 * 86400
+                  and j["result"] in ("Succeeded", "Failed")]
+        prior = [j["duration_min"] for j in rows if j["workflow"] == k
+                 and now - 14 * 86400 <= j["start"] < now - 7 * 86400
+                 and j["result"] in ("Succeeded", "Failed")]
+        med_r = percentile(recent, 50) if len(recent) >= 3 else None
+        med_p = percentile(prior, 50) if len(prior) >= 3 else None
         workflows.append({
+            "median_7d": med_r, "median_prev7d": med_p,
+            "median_change_pct": round(100 * (med_r - med_p) / med_p)
+                                 if med_r and med_p else None,
+            "regression": bool(med_r and med_p and med_r > med_p * 1.5
+                               and med_r - med_p >= 1),
             "workflow": k, "jobs": w["jobs"],
             "minutes": round(w["minutes"], 1),
             "avg_min": round(w["minutes"] / w["jobs"], 2),
@@ -653,9 +734,16 @@ def analytics(c, running):
                       "parts": [round(per.get(n, 0.0), 1) for n in wf_names] +
                                ([round(other, 1)] if other else [])})
     failures = {}
+    reasons = {}
     for j in rows:
         if j["result"] not in ("Succeeded", "Running"):
             failures[j["result"]] = failures.get(j["result"], 0) + 1
+            cat = classify_failure(j["result"], j.get("error_hint"))
+            r = reasons.setdefault(cat, {"category": cat, "jobs": 0,
+                                         "example": ""})
+            r["jobs"] += 1
+            if j.get("error_hint") and not r["example"]:
+                r["example"] = j["error_hint"]
     durs = [j["duration_min"] for j in rows]
     hist = []
     if durs:
@@ -703,6 +791,18 @@ def analytics(c, running):
         "workflows": workflows, "daily": daily,
         "failures": [{"result": k, "jobs": v} for k, v in
                      sorted(failures.items(), key=lambda x: -x[1])],
+        "failure_reasons": sorted(reasons.values(),
+                                  key=lambda r: -r["jobs"]),
+        "cost": {"rate_per_min_usd": COST_PER_MIN,
+                 "total_usd": round(total_min * COST_PER_MIN, 2),
+                 "minutes_30d": round(sum(j["duration_min"] for j in rows
+                                          if j["start"] >= now - 30 * 86400), 1),
+                 "last_30d_usd": round(sum(j["duration_min"] for j in rows
+                                           if j["start"] >= now - 30 * 86400)
+                                       * COST_PER_MIN, 2)},
+        "busy_pct_7d": round(min(100.0, 100 * union_busy_minutes(
+            [j for j in rows if j["start"] >= now - 7 * 86400])
+            / (7 * 24 * 60)), 1),
         "top_longest": sorted(rows, key=lambda j: -j["duration_min"])[:5],
         "busy_pct": busy_pct, "busy_minutes_union": round(busy_min, 1),
         "first_job": rows[0]["start"] if rows else None,
@@ -750,18 +850,22 @@ def sync_jobs(c):
                 rj["stale"] = now - st.st_mtime > 900
                 running_jobs.append(rj)
             continue
-        c.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        c.execute("""INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                      ON CONFLICT(id) DO UPDATE SET
                        workflow=excluded.workflow, job=excluded.job,
                        end=excluded.end, duration_min=excluded.duration_min,
                        result=excluded.result,
+                       error_hint=CASE WHEN excluded.error_hint != ''
+                                       THEN excluded.error_hint
+                                       ELSE jobs.error_hint END,
                        pr_number=COALESCE(excluded.pr_number, jobs.pr_number),
                        pr_title=CASE WHEN excluded.pr_title != ''
                                      THEN excluded.pr_title ELSE jobs.pr_title END""",
                   (j["id"], j["workflow"], j["job"], j["repository"], j["run_id"],
                    j["run_number"], j["actor"], j["event"], j["branch"], j["start"],
                    j["end"], j["duration_min"], j["result"],
-                   j.get("pr_number"), j.get("pr_title", "")))
+                   j.get("pr_number"), j.get("pr_title", ""),
+                   j.get("error_hint", "")))
     for path in list(_parse_cache):
         if path not in seen:
             del _parse_cache[path]
@@ -800,6 +904,12 @@ def _gh(path, token):
                 _etag_cache[path] = (etag, data)
             _rate.update(remaining=r.headers.get("X-RateLimit-Remaining"),
                          reset=r.headers.get("X-RateLimit-Reset"))
+            try:
+                from email.utils import parsedate_to_datetime
+                _rate["skew_s"] = int(parsedate_to_datetime(
+                    r.headers["Date"]).timestamp() - time.time())
+            except Exception:
+                pass
             return data
     except urllib.error.HTTPError as e:
         if e.code == 304 and cached:
@@ -813,6 +923,17 @@ def labels_match(job_labels, runner_labels):
         return None
     return {str(x).lower() for x in job_labels} <= \
            {str(x).lower() for x in runner_labels}
+
+
+def _step_seconds(st):
+    try:
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        a = datetime.strptime(st["started_at"], fmt)
+        b = datetime.strptime(st["completed_at"], fmt) \
+            if st.get("completed_at") else datetime.utcnow()
+        return max(0, int((b - a).total_seconds()))
+    except Exception:
+        return None
 
 
 def _run_item(run, repo, now):
@@ -836,7 +957,21 @@ def _run_item(run, repo, now):
             "for_this_runner": None, "job_labels": None}
 
 
-def github_live(running):
+def queue_eta_min(live, a):
+    """Minutes until a newly queued job for this runner would start:
+    remaining time of the current job + median time of jobs already
+    queued for this runner ahead of it. Estimate, labelled as such."""
+    queued_here = [q for q in live.get("queued", []) if q.get("for_this_runner")]
+    if live.get("state") == "idle":
+        return 0.0
+    eta = (a.get("insights") or {}).get("eta") or {}
+    remaining = eta.get("remaining_min")
+    if remaining is None:
+        remaining = a.get("median_min") or 0
+    return round(remaining + len(queued_here) * (a.get("median_min") or 0), 1)
+
+
+def github_live(running, extra_repos=None):
     now = time.time()
     if _gh_cache["v"] and now - _gh_cache["t"] < 12:
         return _gh_cache["v"]
@@ -864,8 +999,14 @@ def github_live(running):
             res[k] = {}
             errors.append("unreachable")
 
+    # The runner rotates between repos: also check where it actually is
+    # (running job's repo + repos seen in recent history), not only config.
+    repos = list(REPOS)
+    for r in (extra_repos or []):
+        if r and "/" in r and r not in repos:
+            repos.append(r)
     jobs_spec = []
-    for repo in REPOS:
+    for repo in repos:
         jobs_spec += [(f"runners:{repo}", f"/repos/{repo}/actions/runners?per_page=100"),
                       (f"in_progress:{repo}",
                        f"/repos/{repo}/actions/runs?status=in_progress&per_page=20"),
@@ -876,7 +1017,7 @@ def github_live(running):
     [t.join(4.5) for t in ths]
 
     me, runner_labels = None, None
-    for repo in REPOS:
+    for repo in repos:
         for r in res.get(f"runners:{repo}", {}).get("runners", []):
             if r.get("name") == RUNNER_NAME:
                 me = r
@@ -885,7 +1026,7 @@ def github_live(running):
                                  "status": r.get("status"), "busy": r.get("busy"),
                                  "labels": runner_labels, "repo": repo}
     queued, in_progress = [], []
-    for repo in REPOS:
+    for repo in repos:
         for run in res.get(f"queued:{repo}", {}).get("workflow_runs", []):
             queued.append(_run_item(run, repo, now))
         for run in res.get(f"in_progress:{repo}", {}).get("workflow_runs", []):
@@ -911,6 +1052,10 @@ def github_live(running):
                 item["job_started_at"] = job.get("started_at")
                 item["steps"] = {"done": len(done), "total": len(steps),
                                  "current": cur.get("name") if cur else None}
+                item["steps_list"] = [{
+                    "name": st.get("name"), "status": st.get("status"),
+                    "conclusion": st.get("conclusion"),
+                    "duration_s": _step_seconds(st)} for st in steps]
                 item["for_this_runner"] = True
             if job.get("status") == "queued":
                 m = labels_match(job.get("labels"), runner_labels)
@@ -952,12 +1097,14 @@ def github_live(running):
         out["source"] = "github"
     elif errors and len(errors) >= len(jobs_spec):
         out["error"] = errors[0]
-    elif REPOS:
+    elif repos:
         out["error"] = "runner_not_found"
         if not running:
             out["state"] = "unknown"
     if errors and out["source"] == "github":
         out["error"] = "partial:" + errors[0]
+    out["clock_skew_s"] = _rate.get("skew_s")
+    out["repos_checked"] = repos
     if _rate.get("remaining") is not None:
         out["rate_limit"] = {"remaining": int(_rate["remaining"]),
                              "reset": int(_rate["reset"]) if _rate.get("reset") else None}
@@ -1020,6 +1167,23 @@ def csv_safe(v):
     """Neutralise spreadsheet formula injection in exports."""
     s = "" if v is None else str(v)
     return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+
+
+def auth_ok(headers, query):
+    """True when no auth token is configured (open, as before) or the
+    caller presented the configured token. Constant-time compare."""
+    if not AUTH_TOKEN_FILE:
+        return True
+    try:
+        want = read(AUTH_TOKEN_FILE).strip()
+    except Exception:
+        return False
+    if not want:
+        return True
+    got = headers.get("X-Auth-Token") or \
+        (parse_qs(query).get("token") or [""])[0]
+    import hmac
+    return hmac.compare_digest(got, want)
 
 
 # -------------------------------------------------------------------- http
@@ -1114,7 +1278,12 @@ class H(BaseHTTPRequestHandler):
                     (time.time() - rng,))]
                 samples, bucket = downsample(samples)
                 a = analytics(c, running)
-                live = github_live(running)
+                extra = [running.get("repository")] if running else []
+                extra += [r[0] for r in c.execute(
+                    "SELECT DISTINCT repository FROM jobs "
+                    "WHERE start > ? LIMIT 6", (time.time() - 14 * 86400,))]
+                live = github_live(running, extra)
+                live["queue_eta_min"] = queue_eta_min(live, a)
                 score, alerts = health_and_alerts(m, live, a)
                 body = json.dumps({
                     "metrics": m, "samples": samples, "sample_bucket_s": bucket,
@@ -1125,7 +1294,92 @@ class H(BaseHTTPRequestHandler):
                     ensure_ascii=False).encode()
                 c.close()
             self.send_body(body, "application/json; charset=utf-8")
+        elif u.path == "/manifest.webmanifest":
+            body = json.dumps({
+                "name": "Self Runner Manager", "short_name": "Runner",
+                "start_url": "/", "display": "standalone",
+                "background_color": "#0b0f17", "theme_color": "#0b0f17",
+                "icons": [{"src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='38' fill='%2334d399'/%3E%3C/svg%3E",
+                           "sizes": "any", "type": "image/svg+xml"}]}).encode()
+            self.send_body(body, "application/manifest+json",
+                           cache="public, max-age=86400")
+        elif u.path == "/api/summary":
+            with lock:
+                c = db()
+                jobs, running, running_jobs, totals = sync_jobs(c)
+                m = metrics(c)
+                a = analytics(c, running)
+                extra = [running.get("repository")] if running else []
+                live = github_live(running, extra)
+                score, alerts = health_and_alerts(m, live, a)
+                c.close()
+            body = json.dumps({
+                "version": APP_VERSION, "runner": RUNNER_NAME,
+                "state": live["state"], "source": live["source"],
+                "health": score, "alerts": alerts,
+                "cpu_pct": m["cpu_pct"], "disk_pct": m["disk_pct"],
+                "queue": len(live["queued"]),
+                "queue_for_runner": live.get("queue_for_runner"),
+                "queue_eta_min": queue_eta_min(live, a),
+                "eta": a["insights"].get("eta"),
+                "totals": totals, "busy_pct_7d": a["busy_pct_7d"],
+                "cost": a["cost"],
+                "failure_reasons": a["failure_reasons"]},
+                ensure_ascii=False).encode()
+            self.send_body(body, "application/json; charset=utf-8")
+        elif u.path == "/api/jobs":
+            q = parse_qs(u.query)
+            limit = min(max(int(q.get("limit", ["100"])[0] or 100), 1), 1000) \
+                if (q.get("limit", [""])[0]).isdigit() else 100
+            offset = int(q["offset"][0]) if q.get("offset", [""])[0].isdigit() else 0
+            where, args = [], []
+            if q.get("workflow"):
+                where.append("workflow=?"); args.append(q["workflow"][0])
+            if q.get("result"):
+                where.append("result=?"); args.append(q["result"][0])
+            if q.get("q"):
+                where.append("(workflow LIKE ? OR job LIKE ? OR branch LIKE ? "
+                             "OR pr_title LIKE ?)")
+                args += ["%" + q["q"][0] + "%"] * 4
+            clause = (" WHERE " + " AND ".join(where)) if where else ""
+            with lock:
+                c = db(); sync_jobs(c)
+                total = c.execute("SELECT COUNT(*) FROM jobs" + clause,
+                                  args).fetchone()[0]
+                rows = [dict(r) for r in c.execute(
+                    "SELECT * FROM jobs" + clause +
+                    " ORDER BY start DESC LIMIT ? OFFSET ?",
+                    args + [limit, offset])]
+                c.close()
+            self.send_body(json.dumps({"total": total, "limit": limit,
+                                       "offset": offset, "jobs": rows},
+                                      ensure_ascii=False).encode(),
+                           "application/json; charset=utf-8")
+        elif u.path == "/api/backup.db":
+            if not auth_ok(self.headers, u.query):
+                self.send_body(b'{"error":"unauthorized"}',
+                               "application/json", status=401)
+                return
+            with lock:
+                c = db(); sync_jobs(c)
+                try:
+                    body = c.serialize()
+                except Exception:
+                    import tempfile
+                    fd, tmp = tempfile.mkstemp(suffix=".db")
+                    os.close(fd)
+                    dst = sqlite3.connect(tmp)
+                    c.backup(dst); dst.close()
+                    body = open(tmp, "rb").read(); os.unlink(tmp)
+                c.close()
+            self.send_body(body, "application/octet-stream",
+                           {"Content-Disposition":
+                            "attachment; filename=runner-status.db"})
         elif u.path == "/api/metrics":
+            if not auth_ok(self.headers, u.query):
+                self.send_body(b'{"error":"unauthorized"}',
+                               "application/json", status=401)
+                return
             with lock:
                 c = db()
                 m = metrics(c)
@@ -1153,11 +1407,19 @@ class H(BaseHTTPRequestHandler):
                 f"runner_job_minutes_total {round(tot['mins'], 1)}",
                 f"runner_jobs_succeeded_total {tot['ok'] or 0}",
                 f"runner_jobs_failed_total {tot['bad'] or 0}",
+                f"runner_cpu_steal_pct {m['cpu_steal_pct']}",
+                f"runner_cpu_iowait_pct {m['cpu_iowait_pct']}",
+                f"runner_net_errors_total {m['net_errors_total']}",
+                f"runner_net_drops_total {m['net_drops_total']}",
                 f'runner_up{{version="{APP_VERSION}"}} 1',
             ]
             self.send_body(("\n".join(lines) + "\n").encode(),
                            "text/plain; version=0.0.4; charset=utf-8")
         elif u.path in ("/api/export.csv", "/api/export.json"):
+            if not auth_ok(self.headers, u.query):
+                self.send_body(b'{"error":"unauthorized"}',
+                               "application/json", status=401)
+                return
             with lock:
                 c = db(); sync_jobs(c)
                 rows = [dict(r) for r in c.execute(

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b0f17">
+<link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='38' fill='%2334d399'/%3E%3C/svg%3E">
 <title>{{k004}}</title>
 <style>
@@ -285,7 +286,7 @@ const faNum=n=>Number(n).toLocaleString(LOCALE);
 const css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const PALETTE=['#38bdf8','#818cf8','#34d399','#fbbf24','#f472b6','#a78bfa','#fb923c','#2dd4bf'];
 let range=86400,lastData=null,runningSince=null,paused=false,livePts=[],zoomWin=null,animT=1;
-if(localStorage.getItem('rs-theme')==='light')document.documentElement.classList.add('light');
+if(localStorage.getItem('rs-theme')==='light'||(!localStorage.getItem('rs-theme')&&matchMedia('(prefers-color-scheme: light)').matches))document.documentElement.classList.add('light');
 $('themeBtn').onclick=()=>{const l=document.documentElement.classList.toggle('light');
   localStorage.setItem('rs-theme',l?'light':'dark');if(lastData)render(lastData)};
 document.querySelectorAll('.rng').forEach(b=>b.onclick=()=>{
@@ -549,6 +550,8 @@ function renderLive(d){
     const eta=d.analytics.insights.eta;
     if(eta)h+=`<div>${eta.over_expected?tr('k216')+faNum(eta.expected_min)+tr('k217'):tr('k211')+faNum(eta.remaining_min)+tr('k212')+faNum(eta.based_on)+tr('k213')+tr('k214')+faNum(eta.p95_min)+tr('k215')}</div>`;
     if(cur&&cur.steps)h+=`<div>${tr('k218')}${faNum(cur.steps.done)}${tr('k219')}${faNum(cur.steps.total)}${cur.steps.current?' · '+tr('k243')+'<b>'+esc(cur.steps.current)+'</b>':''}</div>`;
+    if(cur&&cur.steps_list)h+=`<div class="q" style="line-height:1.9">`+cur.steps_list.map(st=>
+      `${st.status==='completed'?(st.conclusion==='success'?'✅':st.conclusion==='skipped'?'⏭':'❌'):st.status==='in_progress'?'▶️':'○'} ${esc(st.name)}${st.duration_s!=null?' <span class="ltr mut">'+Math.floor(st.duration_s/60)+':'+String(st.duration_s%60).padStart(2,'0')+'</span>':''}`).join('<br>')+'</div>';
     if(r.stale)h+=`<div class="mut">${tr('k248')}${faNum(r.log_age_s)}${tr('k209')}</div>`;
   }else if(cur){
     h+=`<div>${esc(cur.workflow)} · ${cur.pr_number?prLink('Opselon/NSE-Platform',cur.pr_number,cur.title):esc(cur.title||'')} · <a class="ltr" target="_blank" rel="noopener" href="${esc(cur.html_url)}">run #${esc(cur.run_number)}</a></div>`;
@@ -563,11 +566,14 @@ function renderLive(d){
     `⏳ ${esc(x.workflow)} · ${x.pr_number?prLink(x.repo||'Opselon/NSE-Platform',x.pr_number,x.title):esc(x.title||'')} · <a class="ltr" target="_blank" rel="noopener" href="${esc(x.html_url)}">run #${esc(x.run_number)}</a> <span class="ltr mut">${esc(x.branch)}</span>`+
     (x.wait_min!=null?` · ${tr('k220')}${faNum(x.wait_min)}${tr('k221')}`:'')+
     (x.for_this_runner===true?` · <b>${tr('k222')}</b>`:x.for_this_runner===false?` · <span class="mut">${tr('k223')}</span>`:'')).join('<br>'):'')+'</div>';
+  if(L.queue_eta_min!=null&&L.state!=='idle')h+=`<div>${tr('k249')}${faNum(L.queue_eta_min)}${tr('k250')}</div>`;
   const age=L.checked_at?Math.max(0,Math.round(Date.now()/1000-L.checked_at)):null;
   h+=`<div class="q">${tr('k205')}${L.source==='github'?tr('k206'):tr('k207')}`+
     (age!=null?` · ${tr('k208')}${faNum(age)}${tr('k209')}`:'')+
     (L.runner&&L.runner.labels?` · ${tr('k239')}<span class="ltr">${esc(L.runner.labels.join(', '))}</span>`:'')+
-    (L.rate_limit?` · ${tr('k240')}${faNum(L.rate_limit.remaining)}`:'')+'</div>';
+    (L.rate_limit?` · ${tr('k240')}${faNum(L.rate_limit.remaining)}`:'')+
+    (L.clock_skew_s!=null&&Math.abs(L.clock_skew_s)>5?` · ${tr('k264')}${faNum(L.clock_skew_s)}${tr('k265')}`:'')+
+    (L.repos_checked&&L.repos_checked.length>1?`<br>${tr('k266')}<span class="ltr">${esc(L.repos_checked.join(', '))}</span>`:'')+'</div>';
   const el=$('live');el.className='live '+st;el.innerHTML=h;
 }
 function renderJobs(d){
@@ -603,6 +609,10 @@ function renderInsights(d){
     m.quota_days_left!=null?`${tr('k150')}${m.quota_days_left>90?tr('k147'):`${tr('k148')}${faNum(Math.round(m.quota_days_left))}${tr('k149')}`}`:tr('k151'),
     d.running?`${tr('k152')}${esc(d.running.workflow)}${tr('k153')}`:tr('k154'),
     i.success_7d_pct!=null?`${tr('k237')}<b>${faNum(i.success_7d_pct)}${tr('k177')}</b> (${faNum(i.success_7d_n)}${tr('k068')})`:tr('k237')+'–',
+    `${tr('k263')}<b>${faNum(d.analytics.busy_pct_7d)}${tr('k177')}</b>`,
+    d.analytics.failure_reasons&&d.analytics.failure_reasons.length
+      ? `${tr('k251')}: `+d.analytics.failure_reasons.map(r=>`<b>${esc(tr('failcat_'+r.category))}</b> ×${faNum(r.jobs)}`).join(' · ')
+      : `${tr('k251')}: –`,
   ];
   $('insights').innerHTML=cards.map(t=>`<div class="insight">${t}</div>`).join('');
 }
@@ -877,12 +887,16 @@ function render(d){
     card(tr('k193'),a.avg_min,tr('k069'),null,`${tr('k246')}${a.median_min} · p95 = ${a.p95_min}${tr('k088')}`)+
     card(tr('k194'),d.health?d.health.score:'–','/ 100',d.health?d.health.score:null,
       (d.running?tr('k195'):tr('k196'))+' · '+(a.failures.length?tr('k197')+a.failures.map(f=>`${esc(f.result)} ×${f.jobs}`).join(' · '):tr('k198')))+
+    card(tr('k252'),'$'+faNum(d.analytics.cost.total_usd),tr('k253'),
+      null,'$'+faNum(d.analytics.cost.last_30d_usd)+tr('k254')+d.analytics.cost.rate_per_min_usd+tr('k255'))+
     `<div class="card"><h3>${tr('k226')}${m.cpu_temp_c?' · '+tr('k234')+faNum(m.cpu_temp_c)+'°C':''}</h3>`+
       (m.cpu_per_core||[]).map((v,i)=>`<div class="corebar"><span>cpu${i}</span><span class="bar"><i style="width:${v}%"></i></span><span>${v}%</span></div>`).join('')+
       `<div class="note">${tr('k227')}: `+(m.runner_processes||[]).map(p=>
         `${tr(p.name==='listener'?'k228':'k229')} ${fmtB(p.rss_bytes)}${p.cpu_pct!=null?' · '+p.cpu_pct+'%':''}`).join(' · ')+
       `<br>${tr('k230')}: ${tr('k231')}${fmtB(m.disk_read_rate)}/s${tr('k232')}${fmtB(m.disk_write_rate)}/s`+
       (m.pressure&&m.pressure.cpu_some_avg60!=null?`<br>${tr('k233')}: CPU ${m.pressure.cpu_some_avg60}% · IO ${m.pressure.io_some_avg60??'–'}% · RAM ${m.pressure.memory_some_avg60??'–'}%`:'')+
+      `<br>${tr('k256')}${m.cpu_steal_pct}%${tr('k257')}${m.cpu_iowait_pct}% · ${tr('k258')}${m.inode_pct??'–'}% · ${tr('k259')}${faNum(m.net_errors_total)}${tr('k260')}${faNum(m.net_drops_total)}`+
+      ((m.net_iface_rates||[]).length>1?'<br>'+m.net_iface_rates.map(x=>`<span class="ltr">${esc(x.name)} ↓${fmtB(x.rx_rate)}/s ↑${fmtB(x.tx_rate)}/s</span>`).join(' · '):'')+
       `</div></div>`;
   $('alerts').innerHTML=(d.health&&d.health.alerts.length)
     ? d.health.alerts.map(al=>`<span class="alert ${al.severity}">${esc(tr('alert_'+al.code).replace('{v}',al.value??''))}</span>`).join('')
@@ -892,7 +906,7 @@ function render(d){
   const sel=$('fWf'),cur=sel.value;
   sel.innerHTML=tr('k199')+a.workflows.map(w=>`<option ${w.workflow===cur?'selected':''}>${esc(w.workflow)}</option>`).join('');
   renderJobs(d);
-  $('wfRows').innerHTML=a.workflows.map(w=>`<tr><td><b>${esc(w.workflow)}</b></td>
+  $('wfRows').innerHTML=a.workflows.map(w=>`<tr><td><b>${esc(w.workflow)}</b>${w.regression?` <span class="pill fail" title="${tr('k261')}${w.median_7d} / ${w.median_prev7d}">⚠ ${tr('k262')} +${faNum(w.median_change_pct)}%</span>`:w.median_change_pct!=null?` <span class="mut" title="${tr('k261')}${w.median_7d} / ${w.median_prev7d}">${w.median_change_pct>=0?'▲':'▼'}${faNum(Math.abs(w.median_change_pct))}%</span>`:''}</td>
     <td>${faNum(w.jobs)}</td><td class="ltr">${w.minutes} min</td><td class="ltr">${w.avg_min} min</td>
     <td class="ltr">${w.p95_min} min</td><td>${w.success_pct==null?'–':faNum(w.success_pct)}${tr('k200')}${new Date(w.last*1000).toLocaleString(LOCALE,{timeZone:'Asia/Tehran',hour12:false})}</td></tr>`).join('')
     ||tr('k201');

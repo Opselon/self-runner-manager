@@ -189,10 +189,40 @@ class TestDownsample(unittest.TestCase):
 class TestI18nSync(unittest.TestCase):
     def keys(self, name):
         path = os.path.join(os.path.dirname(__file__), "..", "lang", name)
-        return set(re.findall(r'"(k\d+|disk_\w+|alert_\w+)"\s*:', open(path).read()))
+        return set(re.findall(r'"(k\d+|disk_\w+|alert_\w+|failcat_\w+)"\s*:', open(path).read()))
 
     def test_en_fa_keys_in_sync(self):
         self.assertEqual(self.keys("en.js"), self.keys("fa.js"))
+
+
+class TestWave3(unittest.TestCase):
+    def test_classify_failure(self):
+        self.assertEqual(app.classify_failure("Cancelled", ""), "cancelled")
+        self.assertEqual(app.classify_failure("Failed", "No space left on device"), "disk")
+        self.assertEqual(app.classify_failure("Failed", "connection reset by peer"), "network")
+        self.assertEqual(app.classify_failure("Failed", "error[E0308]: mismatched types"), "build")
+        self.assertEqual(app.classify_failure("Failed", "something odd"), "unknown")
+
+    def test_extract_error_hint(self):
+        self.assertEqual(app.extract_error_hint("x\n##[error]Process completed with exit code 1."),
+                         "Process completed with exit code 1.")
+        self.assertEqual(app.extract_error_hint("all good"), "")
+
+    def test_queue_eta(self):
+        live = {"state": "busy", "queued": [{"for_this_runner": True},
+                                            {"for_this_runner": False}]}
+        a = {"median_min": 10, "insights": {"eta": {"remaining_min": 5}}}
+        self.assertEqual(app.queue_eta_min(live, a), 15)
+        self.assertEqual(app.queue_eta_min({"state": "idle", "queued": []}, a), 0.0)
+
+    def test_auth_open_when_unconfigured(self):
+        self.assertTrue(app.auth_ok({}, ""))
+
+    def test_step_seconds(self):
+        st = {"started_at": "2026-12-24T10:00:00Z",
+              "completed_at": "2026-12-24T10:02:30Z"}
+        self.assertEqual(app._step_seconds(st), 150)
+        self.assertIsNone(app._step_seconds({}))
 
 
 if __name__ == "__main__":

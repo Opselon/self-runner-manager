@@ -70,6 +70,23 @@ Numbers are only useful if they are true, so v2 fixes the quiet lies:
 - Unit tests cover the accuracy logic (`python3 -m unittest discover -s tests`)
   and CI runs them plus JS syntax and EN/FA key-sync checks.
 
+## Wave 3
+
+- **Rotation-proof repo discovery** — the runner rotates between repos, so
+  live state checks the configured repos *plus* where the runner actually
+  is (running job's repo and recent history), instead of reporting
+  "runner not found" after a rotation.
+- **Step checklist** with per-step durations, **queue ETA** (when a new job
+  would start), **failure classification** (timeout/disk/network/build/
+  test/… from the first error line), **workflow regression flags**
+  (7-day median vs previous 7 days), **hosted-equivalent cost saved**
+  estimate, busy-% last 7 days.
+- CPU **steal/iowait**, inode %, network errors/drops, per-interface rates,
+  clock skew vs GitHub.
+- API: `/api/summary`, `/api/jobs` (filter/paginate), `/api/backup.db`,
+  PWA manifest; optional token auth for export/metrics/backup
+  (`RUNNER_AUTH_TOKEN_FILE`).
+
 ## How it works
 
 ```
