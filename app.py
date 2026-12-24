@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "4.0.0"
+APP_VERSION = "5.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -838,6 +838,8 @@ def analytics(c, running):
                                            if j["start"] >= now - 30 * 86400)
                                        * COST_PER_MIN, 2)},
         "outliers": duration_outliers(rows),
+        "steps_coverage": c.execute(
+            "SELECT COUNT(DISTINCT run_id) FROM steps").fetchone()[0],
         "slowest_steps": [dict(r) for r in c.execute(
             "SELECT step_name, workflow, COUNT(*) n, "
             "ROUND(AVG(duration_s)) avg_s, MAX(duration_s) max_s "
@@ -1078,6 +1080,41 @@ def queue_eta_min(live, a):
         p95_left = (eta.get("p95_min") or 0) - (eta.get("elapsed_min") or 0)
         remaining = p95_left if p95_left > 0 else (a.get("median_min") or 0) / 2
     return round(remaining + len(queued_here) * (a.get("median_min") or 0), 1)
+
+
+def backfill_steps(c, limit=5):
+    """Wave 5: fill step history for recent completed runs from the
+    GitHub jobs API, bounded per call so a page load never storms it.
+    Returns how many runs were backfilled."""
+    token = read(TOKEN_FILE).strip()
+    if not token:
+        return 0
+    rows = c.execute(
+        "SELECT run_id, repository, workflow FROM jobs "
+        "WHERE result IN ('Succeeded','Failed') AND run_id != '' "
+        "AND run_id NOT IN (SELECT DISTINCT run_id FROM steps) "
+        "GROUP BY run_id ORDER BY MAX(start) DESC LIMIT ?", (limit,)).fetchall()
+    done = 0
+    for run_id, repo, workflow in rows:
+        if not repo or "/" not in repo:
+            continue
+        try:
+            res = _gh(f"/repos/{repo}/actions/runs/{run_id}/jobs", token)
+        except Exception:
+            continue
+        for job in res.get("jobs", []):
+            for st in job.get("steps", []):
+                dur = _step_seconds(st)
+                if dur is None:
+                    continue
+                c.execute("INSERT OR REPLACE INTO steps VALUES(?,?,?,?,?,?,?)",
+                          (str(run_id), job.get("name") or "", st.get("name") or "",
+                           workflow or "", dur, st.get("conclusion"),
+                           int(time.time())))
+        done += 1
+    if done:
+        c.commit()
+    return done
 
 
 def github_live(running, extra_repos=None):
@@ -1424,6 +1461,7 @@ class H(BaseHTTPRequestHandler):
                     "WHERE start > ? LIMIT 6", (time.time() - 14 * 86400,))]
                 live = github_live(running, extra)
                 live["queue_eta_min"] = queue_eta_min(live, a)
+                live["steps_backfilled"] = backfill_steps(c)
                 cur = live.get("current") or {}
                 for st in cur.get("steps_list") or []:
                     if st.get("status") == "completed" and st.get("duration_s") is not None:
