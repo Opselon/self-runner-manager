@@ -1,0 +1,13 @@
+[Unit]
+Description=Self Runner Manager status page (socket-activated, exits when idle)
+After=network.target
+Requires=runner-status.socket
+[Service]
+ExecStart=/usr/bin/python3 /opt/runner-status/app.py
+User=runner-status
+SupplementaryGroups=github-runner
+Nice=10
+# Optional overrides (see config.example.env):
+# EnvironmentFile=/etc/runner-status/config.env
+[Install]
+WantedBy=multi-user.target

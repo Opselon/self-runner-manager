@@ -1,0 +1,6 @@
+[Unit]
+Description=Self Runner Manager status socket (scale-to-zero)
+[Socket]
+ListenStream=80
+[Install]
+WantedBy=sockets.target

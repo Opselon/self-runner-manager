@@ -1,0 +1,86 @@
+# Self Runner Manager
+
+A very light, bilingual status page for a GitHub Actions **self-hosted runner** —
+live BUSY / IDLE / OFFLINE state, what job it is running right now (with direct
+links to the exact PR and Actions run), queue, resources, traffic quota,
+job analytics and history.
+
+**Live instance:** https://runner.zarvunoe.ir
+**Persian README:** [README.fa.md](README.fa.md)
+
+## Features
+
+- **Live runner banner** — BUSY / IDLE / OFFLINE, current workflow + job,
+  branch, event, start time (Tehran), elapsed timer, queued runs.
+  PR number/title links straight to that PR; run links to the exact run page.
+  Historical and longest-job rows link to their PR/run too.
+- **Resources** — CPU / RAM / swap / disk gauges with sparklines, resource
+  history (1h / 24h / 7d), live network rate, disk breakdown treemap.
+- **Traffic** — cumulative usage vs quota (default 5 TB / 30 days), daily burn,
+  30-day forecast cone, quota run-out estimate.
+- **Job analytics** — per-workflow minutes/average/p95/success, heatmap
+  (hour × weekday), 12-week calendar, donuts, stacked daily minutes,
+  timeline, duration histogram + scatter with p50/p95, Sankey flow,
+  treemaps, radar, box plots, cumulative mountain, radial clock, 3D bars,
+  today-vs-yesterday, CPU×duration correlation, auto insights.
+- **Export** — CSV / JSON of job history, chart PNG export, print report.
+- **Bilingual** — English is the main/default language; Persian (فارسی) is
+  fully available via the language switcher (choice persists, RTL for fa).
+  All UI strings live in two files: [`lang/en.js`](lang/en.js) and
+  [`lang/fa.js`](lang/fa.js) — keys stay in sync, no hardcoded UI text.
+- **Scale-to-zero** — systemd socket activation: with no visitor there is
+  **no process at all** (zero RAM/CPU, the whole server stays free for CI).
+  First visit wakes it in ~1s; it exits after 120s idle. While open it uses
+  ~25–35 MB RAM at low priority. Resource samples are recorded only while
+  the page is open — no fabricated data, ever.
+- **Stdlib only** — one Python file (`app.py`), SQLite for history, no
+  libraries, no build step. GitHub API responses are cached 12s in-process
+  and only fetched while the page is being viewed.
+
+## How it works
+
+```
+browser ──► systemd socket (:80) ──► app.py (starts on first connection)
+                                        ├─ /            index.html + i18n.js + lang/*.js
+                                        ├─ /api/status  metrics + jobs + live GitHub state
+                                        └─ SQLite       jobs / samples history
+app.py reads the runner's local Worker logs (_diag) for job history and the
+GitHub API (token from a mode-600 file) for live busy/queue/PR data.
+```
+
+## Install
+
+On the runner server, as root:
+
+```sh
+git clone https://github.com/Opselon/self-runner-manager.git
+cd self-runner-manager
+sudo ./install.sh
+# GitHub token (repo scope, read-only is enough for runner/run status):
+sudo install -m 600 -o runner-status /dev/stdin /etc/runner-status/token <<< "YOUR_TOKEN"
+```
+
+Then point your domain/reverse proxy at the server's port 80 (or change
+`ListenStream` in `systemd/runner-status.socket`).
+
+## Configuration
+
+All settings are environment variables — see
+[`config.example.env`](config.example.env): repo, runner name, token file,
+DB path, runner dirs, traffic quota, idle-exit seconds.
+**Secrets are never committed**: the token lives only in the mode-600 token
+file on the server; `.gitignore` excludes token/DB/env files.
+
+## Languages
+
+| File | Language |
+|---|---|
+| `lang/en.js` | English (main / default) |
+| `lang/fa.js` | Persian — فارسی (RTL) |
+
+To add a language: copy `lang/en.js`, translate every value, register it in
+`i18n.js`.
+
+## License
+
+MIT
