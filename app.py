@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "7.0.0"
+APP_VERSION = "8.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -98,6 +98,9 @@ def db():
           diff_min REAL, ts INTEGER, PRIMARY KEY(run_id, job_name));
         CREATE TABLE IF NOT EXISTS alert_events(
           ts INTEGER, code TEXT, severity TEXT, value TEXT, state TEXT);
+        CREATE TABLE IF NOT EXISTS live_samples(
+          ts INTEGER, state TEXT, queue INTEGER, queue_for_runner INTEGER,
+          oldest_wait_min REAL, health INTEGER);
         CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
         CREATE INDEX IF NOT EXISTS idx_jobs_start ON jobs(start);""")
         # Migrate pre-v2 databases in place.
@@ -1126,6 +1129,33 @@ def record_alert_events(c, alerts):
         "ORDER BY ts DESC LIMIT 20")]
 
 
+def record_live_sample(c, live, score):
+    """Wave 8: at most one live snapshot per minute (page-open driven,
+    honest about coverage) + 24h queue-wait stats from those snapshots."""
+    now = int(time.time())
+    last = c.execute("SELECT MAX(ts) FROM live_samples").fetchone()[0] or 0
+    if now - last >= 60:
+        waits = [q.get("wait_min") or 0 for q in live.get("queued") or []]
+        c.execute("INSERT INTO live_samples VALUES(?,?,?,?,?,?)",
+                  (now, live.get("state"), len(live.get("queued") or []),
+                   live.get("queue_for_runner"),
+                   max(waits) if waits else 0, score))
+        c.execute("DELETE FROM live_samples WHERE ts < ?",
+                  (now - 30 * 86400,))
+        c.commit()
+    rows = [dict(r) for r in c.execute(
+        "SELECT * FROM live_samples WHERE ts > ? ORDER BY ts",
+        (now - 86400,))]
+    if not rows:
+        return {"samples_24h": 0}
+    waits = [r["oldest_wait_min"] for r in rows]
+    return {"samples_24h": len(rows),
+            "queue_wait_p95_min": percentile(waits, 95),
+            "queue_wait_max_min": max(waits),
+            "busy_snapshot_pct": round(
+                100 * sum(1 for r in rows if r["state"] == "busy") / len(rows), 1)}
+
+
 def backfill_steps(c, limit=5):
     """Wave 5: fill step history for recent completed runs from the
     GitHub jobs API, bounded per call so a page load never storms it.
@@ -1530,6 +1560,7 @@ class H(BaseHTTPRequestHandler):
                         (time.time() - 7 * 86400,))], m["disk_total"])
                 score, alerts = health_and_alerts(m, live, a)
                 a["alert_history"] = record_alert_events(c, alerts)
+                a["live_history"] = record_live_sample(c, live, score)
                 body = json.dumps({
                     "metrics": m, "samples": samples, "sample_bucket_s": bucket,
                     "jobs": jobs, "running": running,
