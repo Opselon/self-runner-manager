@@ -218,6 +218,24 @@ class TestWave3(unittest.TestCase):
     def test_auth_open_when_unconfigured(self):
         self.assertTrue(app.auth_ok({}, ""))
 
+    def test_error_hint_strict(self):
+        self.assertEqual(app.extract_error_hint('"errorMessages": [],'), "")
+        self.assertEqual(app.extract_error_hint("Error: boom happened"), "boom happened")
+
+    def test_filter_queue_stale_and_foreign(self):
+        q = [{"repo": "Opselon/NSE-Platform", "wait_min": 5},
+             {"repo": "Opselon/NexusTradingForexBot", "wait_min": 24000},
+             {"repo": "Opselon/Other", "wait_min": 3}]
+        kept, stale = app.filter_queue(q, None, None)
+        self.assertEqual([x["repo"] for x in kept], ["Opselon/NSE-Platform"])
+        self.assertEqual(stale, 1)
+
+    def test_queue_eta_over_expected_not_zero(self):
+        live = {"state": "busy", "queued": []}
+        a = {"median_min": 10, "insights": {"eta": {
+            "remaining_min": 0, "p95_min": 20, "elapsed_min": 12}}}
+        self.assertEqual(app.queue_eta_min(live, a), 8)
+
     def test_step_seconds(self):
         st = {"started_at": "2026-12-24T10:00:00Z",
               "completed_at": "2026-12-24T10:02:30Z"}

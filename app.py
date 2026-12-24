@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -306,18 +306,48 @@ def _disk_refresh():
                {"label": "logs", "bytes": logs, "truncated": lt},
                {"label": "home", "bytes": home, "truncated": ht}]
         _disk_cache.update(t=time.time(), v=out, refreshing=False)
+        try:
+            c = sqlite3.connect(DB, timeout=5)
+            c.execute("INSERT OR REPLACE INTO kv VALUES('disk_breakdown',?)",
+                      (json.dumps(out),))
+            c.commit(); c.close()
+        except Exception:
+            pass
     except Exception:
         _disk_cache["refreshing"] = False
 
 
 def disk_breakdown():
     now = time.time()
+    if _disk_cache["v"] is None:
+        try:
+            c = sqlite3.connect(DB, timeout=5)
+            row = c.execute(
+                "SELECT v FROM kv WHERE k='disk_breakdown'").fetchone()
+            c.close()
+            if row:
+                _disk_cache.update(t=0, v=json.loads(row[0]))
+        except Exception:
+            pass
     if _disk_cache["v"] and now - _disk_cache["t"] < 900:
         return _disk_cache["v"]
     if not _disk_cache.get("refreshing"):
         _disk_cache["refreshing"] = True
         threading.Thread(target=_disk_refresh, daemon=True).start()
     return _disk_cache["v"] or []
+
+
+_name_cache = {"t": 0, "v": None}
+
+
+def effective_runner_name():
+    now = time.time()
+    if _name_cache["v"] and now - _name_cache["t"] < 60:
+        return _name_cache["v"]
+    _, agent = runner_identity()
+    name = agent or RUNNER_NAME
+    _name_cache.update(t=now, v=name)
+    return name
 
 
 def runner_identity():
@@ -416,7 +446,9 @@ def metrics(c):
     ver, agent_name = runner_identity()
     m = {"ts": int(now), "hostname": os.uname().nodename,
          "app_version": APP_VERSION,
-         "runner_name": RUNNER_NAME, "runner_agent_name": agent_name,
+         "runner_name": agent_name or RUNNER_NAME,
+         "runner_name_configured": RUNNER_NAME,
+         "runner_agent_name": agent_name,
          "runner_version": ver, "repos": REPOS,
          "tz_offset_min": TZ_OFFSET_MIN,
          "uptime_s": int(float(read("/proc/uptime").split()[0])),
@@ -538,11 +570,12 @@ def classify_failure(result, hint):
 def extract_error_hint(text):
     m = re.search(r"##\[error\](.+)", text)
     if not m:
-        lines = [ln for ln in text.splitlines() if "error" in ln.lower()]
-        m = re.search(r"(.+)", lines[-1]) if lines else None
+        m = re.search(r"^.*\b(?:Error|error):\s*(.+)$", text, re.M)
     if not m:
         return ""
     hint = TS.sub("", m.group(1)).strip(" ]")
+    if "errorMessages" in hint:
+        return ""
     return hint[:220]
 
 
@@ -957,6 +990,23 @@ def _run_item(run, repo, now):
             "for_this_runner": None, "job_labels": None}
 
 
+def filter_queue(queued, me, running):
+    """Drop stale (>24h) queued runs and queues of unrelated repos.
+    Returns (kept, stale_count)."""
+    keep_repos = {REPO}
+    if running and running.get("repository"):
+        keep_repos.add(running["repository"])
+    kept, stale = [], 0
+    for q in queued:
+        if (q.get("wait_min") or 0) > 1440:
+            stale += 1
+            continue
+        if me is None and q.get("repo") not in keep_repos:
+            continue
+        kept.append(q)
+    return kept, stale
+
+
 def queue_eta_min(live, a):
     """Minutes until a newly queued job for this runner would start:
     remaining time of the current job + median time of jobs already
@@ -966,8 +1016,9 @@ def queue_eta_min(live, a):
         return 0.0
     eta = (a.get("insights") or {}).get("eta") or {}
     remaining = eta.get("remaining_min")
-    if remaining is None:
-        remaining = a.get("median_min") or 0
+    if not remaining:
+        p95_left = (eta.get("p95_min") or 0) - (eta.get("elapsed_min") or 0)
+        remaining = p95_left if p95_left > 0 else (a.get("median_min") or 0) / 2
     return round(remaining + len(queued_here) * (a.get("median_min") or 0), 1)
 
 
@@ -1019,7 +1070,7 @@ def github_live(running, extra_repos=None):
     me, runner_labels = None, None
     for repo in repos:
         for r in res.get(f"runners:{repo}", {}).get("runners", []):
-            if r.get("name") == RUNNER_NAME:
+            if r.get("name") == effective_runner_name():
                 me = r
                 runner_labels = [lb.get("name") for lb in r.get("labels", [])]
                 out["runner"] = {"name": r.get("name"), "os": r.get("os"),
@@ -1031,6 +1082,10 @@ def github_live(running, extra_repos=None):
             queued.append(_run_item(run, repo, now))
         for run in res.get(f"in_progress:{repo}", {}).get("workflow_runs", []):
             in_progress.append(_run_item(run, repo, now))
+    if me is not None and out.get("runner"):
+        queued = [q for q in queued if q.get("repo") == out["runner"]["repo"]]
+    queued, stale = filter_queue(queued, me, running)
+    out["queue_stale"] = stale
     queued.sort(key=lambda x: x["created_at"])
 
     # Jobs API: which queued runs can actually land on THIS runner, and
@@ -1042,7 +1097,7 @@ def github_live(running, extra_repos=None):
         except Exception:
             return
         for job in data.get("jobs", []):
-            if want_steps and job.get("runner_name") == RUNNER_NAME \
+            if want_steps and job.get("runner_name") == effective_runner_name() \
                     and job.get("status") == "in_progress":
                 steps = job.get("steps") or []
                 done = [s for s in steps if s.get("status") == "completed"]
@@ -1103,6 +1158,7 @@ def github_live(running, extra_repos=None):
             out["state"] = "unknown"
     if errors and out["source"] == "github":
         out["error"] = "partial:" + errors[0]
+    out["runner_name"] = effective_runner_name()
     out["clock_skew_s"] = _rate.get("skew_s")
     out["repos_checked"] = repos
     if _rate.get("remaining") is not None:
@@ -1314,7 +1370,7 @@ class H(BaseHTTPRequestHandler):
                 score, alerts = health_and_alerts(m, live, a)
                 c.close()
             body = json.dumps({
-                "version": APP_VERSION, "runner": RUNNER_NAME,
+                "version": APP_VERSION, "runner": effective_runner_name(),
                 "state": live["state"], "source": live["source"],
                 "health": score, "alerts": alerts,
                 "cpu_pct": m["cpu_pct"], "disk_pct": m["disk_pct"],
