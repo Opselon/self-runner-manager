@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "6.0.0"
+APP_VERSION = "7.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -96,6 +96,8 @@ def db():
         CREATE TABLE IF NOT EXISTS recon(
           run_id TEXT, job_name TEXT, gh_min REAL, local_min REAL,
           diff_min REAL, ts INTEGER, PRIMARY KEY(run_id, job_name));
+        CREATE TABLE IF NOT EXISTS alert_events(
+          ts INTEGER, code TEXT, severity TEXT, value TEXT, state TEXT);
         CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
         CREATE INDEX IF NOT EXISTS idx_jobs_start ON jobs(start);""")
         # Migrate pre-v2 databases in place.
@@ -1096,6 +1098,34 @@ def recon_diff(gh_min, local_min):
     return round(gh_min - local_min, 2)
 
 
+def alert_transitions(prev_codes, alerts):
+    """(started, cleared) alert code sets between two observations."""
+    cur = {a["code"] for a in alerts}
+    prev = set(prev_codes or [])
+    return sorted(cur - prev), sorted(prev - cur)
+
+
+def record_alert_events(c, alerts):
+    row = c.execute("SELECT v FROM kv WHERE k='last_alerts'").fetchone()
+    prev = json.loads(row[0]) if row else []
+    started, cleared = alert_transitions(prev, alerts)
+    by_code = {a["code"]: a for a in alerts}
+    now = int(time.time())
+    for code in started:
+        a = by_code[code]
+        c.execute("INSERT INTO alert_events VALUES(?,?,?,?,?)",
+                  (now, code, a["severity"], str(a.get("value")), "started"))
+    for code in cleared:
+        c.execute("INSERT INTO alert_events VALUES(?,?,?,?,?)",
+                  (now, code, "", "", "cleared"))
+    c.execute("INSERT OR REPLACE INTO kv VALUES('last_alerts',?)",
+              (json.dumps(sorted(by_code)),))
+    c.commit()
+    return [dict(r) for r in c.execute(
+        "SELECT ts, code, severity, value, state FROM alert_events "
+        "ORDER BY ts DESC LIMIT 20")]
+
+
 def backfill_steps(c, limit=5):
     """Wave 5: fill step history for recent completed runs from the
     GitHub jobs API, bounded per call so a page load never storms it.
@@ -1499,6 +1529,7 @@ class H(BaseHTTPRequestHandler):
                         "WHERE ts > ? ORDER BY ts",
                         (time.time() - 7 * 86400,))], m["disk_total"])
                 score, alerts = health_and_alerts(m, live, a)
+                a["alert_history"] = record_alert_events(c, alerts)
                 body = json.dumps({
                     "metrics": m, "samples": samples, "sample_bucket_s": bucket,
                     "jobs": jobs, "running": running,
