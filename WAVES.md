@@ -10,14 +10,15 @@ verified against real runner data, and EN/FA strings stay in sync.
 Done: v1 bilingual status · v2 accuracy/power · v3 rotation-proof
 discovery, steps, queue ETA, failure reasons, regression, cost ·
 v3.1 effective runner name · v4 fleet, update check, slowest steps,
-disk forecast, outliers, OpenAPI/selftest.
+disk forecast, outliers, OpenAPI/selftest · v5 step backfill ·
+v6 duration reconciliation · v7 alert history · v8 live snapshots.
 
 | Wave | Scope |
 |---|---|
-| 5 | Step-history backfill from GitHub jobs API for recent completed runs |
-| 6 | Job duration reconciliation: GitHub job time vs local Worker-log time |
-| 7 | Alert history timeline (transitions recorded, shown in UI) |
-| 8 | Live snapshots history: queue wait / busy sampled while page open |
+| 5 ✅ | Step-history backfill from GitHub jobs API for recent completed runs |
+| 6 ✅ | Job duration reconciliation: GitHub job time vs local Worker-log time |
+| 7 ✅ | Alert history timeline (transitions recorded, shown in UI) |
+| 8 ✅ | Live snapshots history: queue wait / busy sampled while page open |
 | 9 | Workflow SLOs: success target, error budget burn |
 | 10 | Capacity model: when a second runner pays off (queue wait p95) |
 | 11 | Per-job traffic estimate from sample deltas during the job |

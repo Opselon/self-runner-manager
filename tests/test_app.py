@@ -270,5 +270,19 @@ class TestWave4(unittest.TestCase):
         self.assertEqual(out[0]["duration_min"], 60)
 
 
+class TestWaves5to8(unittest.TestCase):
+    def test_recon_diff(self):
+        self.assertEqual(app.recon_diff(10.5, 10.0), 0.5)
+        self.assertIsNone(app.recon_diff(None, 1))
+
+    def test_alert_transitions(self):
+        started, cleared = app.alert_transitions(
+            ["disk_high"], [{"code": "queue_wait"}, {"code": "disk_high"}])
+        self.assertEqual(started, ["queue_wait"])
+        self.assertEqual(cleared, [])
+        started, cleared = app.alert_transitions(["disk_high"], [])
+        self.assertEqual(cleared, ["disk_high"])
+
+
 if __name__ == "__main__":
     unittest.main()

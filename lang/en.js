@@ -304,5 +304,15 @@ window.I18N=window.I18N||{};window.I18N.en={
  "k275": "Duration outliers: ",
  "k276": " min vs median ",
  "k277": "runner update available: ",
- "alert_runner_outdated": "🟠 Runner update available: {v}"
+ "alert_runner_outdated": "🟠 Runner update available: {v}",
+ "k278": "Alert history",
+ "k279": "started",
+ "k280": "cleared",
+ "k281": "Duration check (GitHub vs local): avg |diff| ",
+ "k282": " min · max ",
+ "k283": " min · n=",
+ "k284": "Queue wait 24h (snapshots): p95 ",
+ "k285": " min · max ",
+ "k286": " min · busy ",
+ "k287": "% of snapshots (n="
 };

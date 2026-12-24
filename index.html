@@ -181,6 +181,9 @@ img,canvas,svg{max-width:100%}
 
 <div class="grid2" style="margin-top:14px">
   <div class="card"><h3>{{k267}}</h3><div id="fleet" class="mut" style="font-size:13px;line-height:2">…</div></div>
+  <div class="card"><h3>{{k278}}</h3><div id="alertHist" class="mut" style="font-size:13px;line-height:2">…</div></div>
+</div>
+<div class="grid2" style="margin-top:14px">
   <div class="card"><h3>{{k268}}</h3><div id="slowSteps" class="mut" style="font-size:13px;line-height:2">…</div></div>
 </div>
 
@@ -616,6 +619,12 @@ function renderInsights(d){
     d.running?`${tr('k152')}${esc(d.running.workflow)}${tr('k153')}`:tr('k154'),
     i.success_7d_pct!=null?`${tr('k237')}<b>${faNum(i.success_7d_pct)}${tr('k177')}</b> (${faNum(i.success_7d_n)}${tr('k068')})`:tr('k237')+'–',
     `${tr('k263')}<b>${faNum(d.analytics.busy_pct_7d)}${tr('k177')}</b>`,
+    d.analytics.recon&&d.analytics.recon.n
+      ? `${tr('k281')}<b>${faNum(d.analytics.recon.avg_abs_diff_min)}${tr('k282')}${faNum(d.analytics.recon.max_abs_diff_min)}${tr('k283')}${faNum(d.analytics.recon.n)}</b>`
+      : `${tr('k281')}–`,
+    d.analytics.live_history&&d.analytics.live_history.samples_24h
+      ? `${tr('k284')}<b>${faNum(d.analytics.live_history.queue_wait_p95_min)}${tr('k285')}${faNum(d.analytics.live_history.queue_wait_max_min)}${tr('k286')}${faNum(d.analytics.live_history.busy_snapshot_pct)}${tr('k287')}${faNum(d.analytics.live_history.samples_24h)})</b>`
+      : `${tr('k284')}–`,
     d.analytics.disk_forecast&&d.analytics.disk_forecast.days_until_full!=null
       ? `${tr('k272')}<b>${faNum((d.analytics.disk_forecast.bytes_per_day/1073741824).toFixed(2))}${tr('k273')}${faNum(d.analytics.disk_forecast.days_until_full)}${tr('k274')}</b>`
       : `${tr('k272')}–`,
@@ -915,6 +924,8 @@ function render(d){
     : `<span class="alert ok">${tr('k245')}</span>`;
   $('fleet').innerHTML=(d.live.fleet||[]).map(r=>
     `${r.status==='online'?(r.busy?'🟠':'🟢'):'🔴'} <b style="color:var(--txt)">${esc(r.name)}</b> <span class="ltr mut">${esc(r.repo)}</span> <span class="mut">${esc((r.labels||[]).join(', '))}</span>`).join('<br>')||'–';
+  $('alertHist').innerHTML=(a.alert_history||[]).slice(0,8).map(e=>
+    `${e.state==='started'?'🟠':'✅'} <b style="color:var(--txt)">${esc(e.code)}</b> ${tr(e.state==='started'?'k279':'k280')} <span class="mut">${new Date(e.ts*1000).toLocaleString()}</span>`).join('<br>')||'–';
   $('slowSteps').innerHTML=(a.slowest_steps||[]).map(st=>
     `<b style="color:var(--txt)">${esc(st.step_name)}</b> · ${tr('k269')}${faNum(st.avg_s)}${tr('k270')}${faNum(st.max_s)}${tr('k271')}${faNum(st.n)}`).join('<br>')||'–';
   renderLive(d);renderInsights(d);renderWave4(d);
