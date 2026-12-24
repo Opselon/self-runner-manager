@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "8.0.0"
+APP_VERSION = "8.1.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -1156,15 +1156,19 @@ def record_live_sample(c, live, score):
                 100 * sum(1 for r in rows if r["state"] == "busy") / len(rows), 1)}
 
 
-def backfill_steps(c, limit=5):
+def backfill_steps(c, limit=3):
     """Wave 5: fill step history for recent completed runs from the
     GitHub jobs API, bounded per call so a page load never storms it.
     Returns how many runs were backfilled."""
     token = read(TOKEN_FILE).strip()
     if not token:
         return 0
+    if not c.execute("SELECT 1 FROM kv WHERE k='recon_v2'").fetchone():
+        c.execute("DELETE FROM recon")
+        c.execute("INSERT OR REPLACE INTO kv VALUES('recon_v2','1')")
+        c.commit()
     rows = c.execute(
-        "SELECT run_id, repository, workflow, duration_min FROM jobs "
+        "SELECT run_id, repository, workflow, SUM(duration_min) FROM jobs "
         "WHERE result IN ('Succeeded','Failed') AND run_id != '' "
         "AND run_id NOT IN (SELECT DISTINCT run_id FROM steps) "
         "GROUP BY run_id ORDER BY MAX(start) DESC LIMIT ?", (limit,)).fetchall()
@@ -1176,14 +1180,14 @@ def backfill_steps(c, limit=5):
             res = _gh(f"/repos/{repo}/actions/runs/{run_id}/jobs", token)
         except Exception:
             continue
+        gh_total_s = sum(_step_seconds(j) or 0 for j in res.get("jobs", []))
+        if gh_total_s and local_min:
+            gh_min = round(gh_total_s / 60, 2)
+            c.execute("INSERT OR REPLACE INTO recon VALUES(?,?,?,?,?,?)",
+                      (str(run_id), "(run total)", gh_min,
+                       round(local_min, 2), recon_diff(gh_min, local_min),
+                       int(time.time())))
         for job in res.get("jobs", []):
-            gh_s = _step_seconds(job)
-            if gh_s is not None:
-                gh_min = round(gh_s / 60, 2)
-                c.execute("INSERT OR REPLACE INTO recon VALUES(?,?,?,?,?,?)",
-                          (str(run_id), job.get("name") or "", gh_min,
-                           local_min, recon_diff(gh_min, local_min),
-                           int(time.time())))
             for st in job.get("steps", []):
                 dur = _step_seconds(st)
                 if dur is None:
