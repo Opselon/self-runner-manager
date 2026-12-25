@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "19.0.0"
+APP_VERSION = "20.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -2413,6 +2413,57 @@ class H(BaseHTTPRequestHandler):
                 elif u.path == "/api/v1/cleanup-plan":
                     out = cleanup_plan_from(
                         disk_inventory(c), bool(snap["running"]))
+                elif u.path == "/api/v1/jobs":
+                    lim = max(1, min(200, int((_q.get("limit") or ["50"])[0] or 50)))
+                    _sql = ("SELECT workflow,job,repository,run_id,branch,"
+                            "start,end,duration_min,result,pr_number "
+                            "FROM jobs WHERE 1=1")
+                    _args = []
+                    for _f, _col in (("repo", "repository"),
+                                     ("result", "result"),
+                                     ("workflow", "workflow")):
+                        _v = (_q.get(_f) or [""])[0]
+                        if _v:
+                            _sql += f" AND {_col}=?"; _args.append(_v)
+                    _before = (_q.get("before") or [""])[0]
+                    if _before:
+                        _sql += " AND start<?"; _args.append(int(_before))
+                    _rows = [dict(r) for r in c.execute(
+                        _sql + " ORDER BY start DESC LIMIT ?",
+                        (*_args, lim))]
+                    out = {"jobs": _rows, "count": len(_rows),
+                           "next_before": _rows[-1]["start"] if len(_rows) == lim else None}
+                elif u.path == "/api/v1/workflows":
+                    _days = max(1, min(90, int((_q.get("days") or ["30"])[0] or 30)))
+                    _since = time.time() - _days * 86400
+                    _by = {}
+                    for r in c.execute(
+                            "SELECT workflow,duration_min,result FROM jobs "
+                            "WHERE start>? AND result IN ('Succeeded','Failed')",
+                            (_since,)):
+                        _by.setdefault(r[0], []).append(r)
+                    out = {"days": _days, "workflows": [
+                        {"workflow": wf, "n": len(v),
+                         "success_pct": round(100 * sum(
+                             1 for x in v if x[2] == "Succeeded") / len(v), 1),
+                         "median_min": round(percentile(
+                             [x[1] for x in v], 50), 2),
+                         "p95_min": round(percentile(
+                             [x[1] for x in v], 95), 2),
+                         "total_min": round(sum(x[1] for x in v), 1)}
+                        for wf, v in sorted(_by.items(),
+                                            key=lambda kv: -len(kv[1]))]}
+                elif u.path == "/api/v1/summary":
+                    _a = analysis(c)
+                    out = {"version": APP_VERSION, "ts": snap["ts"],
+                           "runner": effective_runner_name(),
+                           "state": "busy" if snap["running"] else
+                                    ("queued" if snap["queued"] else "idle"),
+                           "queue_depth": snap["queue_depth"],
+                           "prs_in_flight": len(snap["prs"]),
+                           "last_webhook_age_s": snap["last_webhook_age_s"],
+                           "24h": _a.get("24h"), "disk": _a.get("disk"),
+                           "verdict": _a.get("verdict")}
                 elif u.path == "/api/v1/events":
                     lim = min(100, int(parse_qs(u.query).get(
                         "limit", ["20"])[0] or 20))
@@ -2424,6 +2475,9 @@ class H(BaseHTTPRequestHandler):
                         _sql += " AND event=?"; _args.append(_ev)
                     if _repo:
                         _sql += " AND repo=?"; _args.append(_repo)
+                    _before = (_q.get("before") or [""])[0]
+                    if _before:
+                        _sql += " AND ts<?"; _args.append(int(_before))
                     out = {"events": [dict(r) for r in c.execute(
                         _sql + " ORDER BY ts DESC LIMIT ?",
                         (*_args, lim))]}
@@ -2506,7 +2560,8 @@ class H(BaseHTTPRequestHandler):
                 "/api/backup.db", "/api/selftest",
                 "/api/v1/status", "/api/v1/queue", "/api/v1/prs",
                 "/api/v1/events", "/api/v1/disk", "/api/v1/versions",
-                "/api/v1/cleanup-plan", "/api/v1/analysis", "/api/webhook/github")}
+                "/api/v1/cleanup-plan", "/api/v1/analysis", "/api/v1/jobs",
+                "/api/v1/workflows", "/api/v1/summary", "/api/webhook/github")}
             body = json.dumps({"openapi": "3.0.3",
                                "info": {"title": "Self Runner Manager",
                                         "version": APP_VERSION},

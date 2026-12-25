@@ -76,6 +76,24 @@ TOOLS = [
                     "30d precision, slowest steps, failure categories, "
                     "disk + days-to-full, action verdicts.",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "runner_summary",
+     "description": "One-call summary: state, queue depth, PRs, 24h "
+                    "success/median/p95, disk, action verdicts.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "runner_jobs",
+     "description": "Job history with filters and cursor pagination "
+                    "(next_before).",
+     "inputSchema": {"type": "object", "properties": {
+         "repo": {"type": "string"}, "result": {"type": "string",
+                  "enum": ["Succeeded", "Failed"]},
+         "workflow": {"type": "string"},
+         "limit": {"type": "integer", "default": 50, "maximum": 200},
+         "before": {"type": "integer"}}}},
+    {"name": "runner_workflows",
+     "description": "Per-workflow n/success/median/p95/total minutes "
+                    "over N days.",
+     "inputSchema": {"type": "object", "properties": {
+         "days": {"type": "integer", "default": 30, "maximum": 90}}}},
     {"name": "runner_health",
      "description": "Health view: same payload as runner_status, for "
                     "liveness checks before queueing work.",
@@ -115,7 +133,10 @@ ROUTES = {"runner_status": "/api/v1/status",
           "runner_disk": "/api/v1/disk",
           "runner_versions": "/api/v1/versions",
           "runner_cleanup_plan": "/api/v1/cleanup-plan",
-          "runner_analysis": "/api/v1/analysis"}
+          "runner_analysis": "/api/v1/analysis",
+          "runner_summary": "/api/v1/summary",
+          "runner_jobs": "/api/v1/jobs",
+          "runner_workflows": "/api/v1/workflows"}
 
 
 def fetch(path):
@@ -123,12 +144,14 @@ def fetch(path):
         "X-API-Key": KEY, "Accept": "application/json",
         "User-Agent": "self-runner-manager-mcp/1.0"})
     last = None
-    for _ in range(3):
+    timeout = float(os.environ.get("RUNNER_API_TIMEOUT", "60"))
+    for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read())
         except Exception as e:  # scale-to-zero wake / transient close
             last = e
+            time.sleep(0.4 * (attempt + 1))
     raise last
 
 
@@ -139,6 +162,11 @@ def call_tool(name, args):
     if name == "runner_events":
         limit = max(1, min(100, int((args or {}).get("limit") or 20)))
         return fetch(f"/api/v1/events?limit={limit}")
+    if name in ("runner_jobs", "runner_workflows"):
+        args = args or {}
+        qs = "&".join(f"{k}={urllib.request.quote(str(v), safe='')}"
+                      for k, v in args.items() if v not in (None, ""))
+        return fetch(ROUTES[name] + ("?" + qs if qs else ""))
     if name in ROUTES:
         return fetch(ROUTES[name])
     raise ValueError(f"unknown tool {name}")
@@ -153,7 +181,7 @@ def handle(req):
                   "capabilities": {"tools": {}, "resources": {},
                                    "prompts": {}},
                   "serverInfo": {"name": "self-runner-manager",
-                                 "version": "4.0.0"}}
+                                 "version": "5.0.0"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":
