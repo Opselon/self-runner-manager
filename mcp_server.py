@@ -84,7 +84,7 @@ def fetch(path):
     req = urllib.request.Request(BASE + path, headers={
         "X-API-Key": KEY, "Accept": "application/json",
         "User-Agent": "self-runner-manager-mcp/1.0"})
-    with urllib.request.urlopen(req, timeout=15) as r:
+    with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read())
 
 

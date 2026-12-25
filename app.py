@@ -1533,18 +1533,35 @@ def disk_inventory(c, force=False):
     """Precise, cached (5 min) inventory of what eats the runner disk,
     with the technical reason each item exists."""
     now = time.time()
+    row = c.execute("SELECT v FROM kv WHERE k='disk_inventory'").fetchone()
+    cached = json.loads(row[0]) if row else None
+    if cached and not force and now - cached["ts"] < 300:
+        return cached
     if not force:
-        row = c.execute("SELECT v FROM kv WHERE k='disk_inventory'").fetchone()
-        if row:
-            cached = json.loads(row[0])
-            if now - cached["ts"] < 300:
-                return cached
+        # Scan in background; never block an API/MCP call on du.
+        if not _disk_cache.get("inv_refreshing"):
+            _disk_cache["inv_refreshing"] = True
+            def _scan():
+                try:
+                    cc = db()
+                    disk_inventory(cc, force=True)
+                    cc.close()
+                except Exception:
+                    pass
+                _disk_cache["inv_refreshing"] = False
+            threading.Thread(target=_scan, daemon=True).start()
+        usage = shutil.disk_usage("/")
+        base = cached or {"ts": int(now), "items": [], "top_reason": ""}
+        return {**base, "disk_total": usage.total,
+                "disk_used": usage.used, "disk_free": usage.free,
+                "disk_pct": round(100 * usage.used / usage.total, 1),
+                "scanning": True}
     usage = shutil.disk_usage("/")
     items = []
     for tmpl, label, kind, needed in CACHE_CATALOG:
         path = tmpl.format(home=RUNNER_HOME)
         exists = os.path.exists(path)
-        size, _n, truncated = dir_size(path) if exists else (0, 0, False)
+        size, _n, truncated = dir_size(path, 60000) if exists else (0, 0, False)
         # Children of .cache are the per-repo story; expand them.
         children = []
         if label.startswith("Runner .cache") and exists:
