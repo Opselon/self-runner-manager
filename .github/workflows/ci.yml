@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile
-        run: python3 -m py_compile app.py tests/test_app.py
+        run: python3 -m py_compile app.py mcp_server.py tests/test_app.py
       - name: Unit tests (accuracy logic + i18n key sync)
         run: python3 -m unittest discover -s tests -v
       - name: JS syntax

@@ -99,6 +99,51 @@ Future work is planned as 40 scoped, quality-gated waves in
 [`WAVES.md`](WAVES.md) — capability and accuracy per wave, never
 lines-of-code padding.
 
+## API, Webhooks & MCP (for agents and businesses)
+
+The runner is a product: other agents and businesses must read its state
+**fast**, without polling GitHub. GitHub webhooks push state in; a small
+API and an MCP server serve it out. Scale-to-zero still holds — a webhook
+or API call wakes the app, idle exits it.
+
+### Webhook (inbound, async)
+
+`POST /api/webhook/github` — HMAC-SHA256 verified
+(`X-Hub-Signature-256`, secret in `RUNNER_WEBHOOK_SECRET_FILE`, fail-closed),
+deduplicated by delivery id, answers **202** immediately after recording
+state. No GitHub API calls in the handler. Subscribe repos to
+`workflow_job`, `workflow_run`, `pull_request`, `ping`. Queue state is a
+state machine (`queued → in_progress → completed`) keyed by job id.
+
+### API v1 (outbound, API-key auth)
+
+Header `X-API-Key: <key>` (or `Authorization: Bearer <key>`); key in
+`RUNNER_API_KEY_FILE`, fail-closed unless `RUNNER_API_ALLOW_OPEN=1`.
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/v1/status` | busy/idle, current job, queue depth, next ETA, server CPU/RAM/disk/traffic, totals, webhook freshness |
+| `GET /api/v1/queue` | running job (elapsed, ETA finish) + queued jobs (position, wait, ETA start/finish, labels, PR) + PR grouping |
+| `GET /api/v1/prs` | PRs in flight with queued/running counts and ETA to green |
+| `GET /api/v1/events?limit=20` | recent webhook events |
+| `GET /api/v1/health` | liveness + status payload |
+
+ETAs use each workflow's median duration from local history and are
+labelled with their basis. Work should be **queued, not waited on**:
+read `/api/v1/queue`, see position and ETA, and let the runner drain it.
+
+### MCP server
+
+`mcp_server.py` (stdio, stdlib-only) exposes `runner_status`,
+`runner_queue`, `runner_prs`, `runner_events`, `runner_health`:
+
+```json
+{"mcpServers": {"self-runner-manager": {
+  "command": "python3", "args": ["/path/to/mcp_server.py"],
+  "env": {"RUNNER_API_BASE": "https://runner.zarvunoe.ir",
+          "RUNNER_API_KEY": "<your key>"}}}}
+```
+
 ## How it works
 
 ```

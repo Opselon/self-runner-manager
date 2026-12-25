@@ -12,7 +12,9 @@ discovery, steps, queue ETA, failure reasons, regression, cost ·
 v3.1 effective runner name · v4 fleet, update check, slowest steps,
 disk forecast, outliers, OpenAPI/selftest · v5 step backfill ·
 v6 duration reconciliation · v7 alert history · v8 live snapshots ·
-v9 SLOs · v10 capacity model · v11 job traffic · v12 cache effectiveness.
+v9 SLOs · v10 capacity model · v11 job traffic · v12 cache effectiveness ·
+v13 webhook receiver · v14 API v1 + key auth · v15 MCP server
+(wave 21 webhook pulled forward on owner order).
 
 | Wave | Scope |
 |---|---|
@@ -32,7 +34,7 @@ v9 SLOs · v10 capacity model · v11 job traffic · v12 cache effectiveness.
 | 18 | Runner label coverage matrix vs queued job labels |
 | 19 | Ephemeral-runner mode support (JIT config awareness) |
 | 20 | Multi-host fleet aggregation (several status instances, one page) |
-| 21 | Webhook receiver for workflow_job events (push, not poll) |
+| 21 ✅ | Webhook receiver (done early as v13) |
 | 22 | Optional Telegram alert bridge (offline/disk/queue thresholds) |
 | 23 | Signed webhook alerts (generic, HMAC) |
 | 24 | Data export: Parquet/NDJSON + scheduled backup verification |

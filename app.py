@@ -1862,7 +1862,17 @@ class H(BaseHTTPRequestHandler):
                         "FROM webhook_events ORDER BY ts DESC LIMIT ?",
                         (lim,))]}
                 elif u.path in ("/api/v1/status", "/api/v1/health"):
-                    m = metrics(c)
+                    row = c.execute(
+                        "SELECT v FROM kv WHERE k='v1_metrics'").fetchone()
+                    cached = json.loads(row[0]) if row else None
+                    if cached and time.time() - cached["ts"] < 30:
+                        m = cached["m"]
+                    else:
+                        m = metrics(c)
+                        c.execute(
+                            "INSERT OR REPLACE INTO kv VALUES('v1_metrics',?)",
+                            (json.dumps({"ts": time.time(), "m": m}),))
+                        c.commit()
                     totals = c.execute(
                         "SELECT COUNT(*), COALESCE(SUM(duration_min),0), "
                         "SUM(result='Succeeded'), SUM(result='Failed') "
@@ -1881,13 +1891,13 @@ class H(BaseHTTPRequestHandler):
                         "prs_in_flight": len(snap["prs"]),
                         "server": {"hostname": m["hostname"],
                                    "cpu_pct": m["cpu_pct"],
-                                   "ram_pct": m["ram_pct"],
+                                   "ram_pct": round(100 * m["ram_used"] / m["ram_total"], 1) if m["ram_total"] else None,
                                    "disk_pct": m["disk_pct"],
-                                   "disk_free": m["disk_free"],
+                                   "disk_free": m.get("disk_avail"),
                                    "uptime_s": m["uptime_s"],
                                    "load": m["load"],
-                                   "traffic_used": m["traffic_used"],
-                                   "traffic_quota": m["traffic_quota"]},
+                                   "traffic_used": m.get("traffic_total"),
+                                   "traffic_quota": m.get("traffic_quota")},
                         "totals": {"jobs": totals[0],
                                    "minutes": round(totals[1], 1),
                                    "success": totals[2] or 0,
