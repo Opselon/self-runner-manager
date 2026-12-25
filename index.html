@@ -628,7 +628,7 @@ function renderInsights(d){
           return `${tr('k298')}<b>${fmtB(j.rx_bytes)}${tr('k299')}${fmtB(j.tx_bytes)}</b> (${esc(j.workflow)})`;})()
       : `${tr('k298')}–`,
     d.live.gh_caches&&d.live.gh_caches.length
-      ? `${tr('k300')}`+d.live.gh_caches.map(c=>`<b>${esc(c.repo.split('/')[1])}</b> ${faNum(c.total_count)}${tr('k301')}${fmtB(c.total_size_bytes)}`).join(' · ')
+      ? `${tr('k300')}`+d.live.gh_caches.map(c=>`<b>${esc(c.repo.split('/')[1])}</b> ${faNum(c.total_count)}${tr('k301')}${fmtB(c.size_sample_bytes)} (${faNum(c.size_sample_n)})`).join(' · ')
       : `${tr('k300')}–`,
     d.analytics.cache_steps&&d.analytics.cache_steps.length
       ? `${tr('k302')}`+d.analytics.cache_steps.map(c=>`<b>${esc(c.step_name)}</b> ${faNum(c.avg_s)}s×${faNum(c.n)}`).join(' · ')

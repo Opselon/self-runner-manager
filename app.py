@@ -1443,10 +1443,11 @@ def github_live(running, extra_repos=None):
     caches = []
     for repo in repos[:3]:
         try:
-            res = _gh(f"/repos/{repo}/actions/caches?per_page=1", token)
+            res = _gh(f"/repos/{repo}/actions/caches?per_page=100", token)
             caches.append({"repo": repo,
                            "total_count": res.get("total_count"),
-                           "total_size_bytes": sum(
+                           "size_sample_n": len(res.get("actions_caches", [])),
+                           "size_sample_bytes": sum(
                                x.get("size_in_bytes") or 0
                                for x in res.get("actions_caches", []))})
         except Exception:
