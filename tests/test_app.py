@@ -308,5 +308,43 @@ class TestWaves9to12(unittest.TestCase):
         self.assertIsNone(app.traffic_delta([], 0, 1))
 
 
+class TestWaves13to14(unittest.TestCase):
+    def test_webhook_signature(self):
+        import hashlib, hmac as h
+        body = b'{"action":"queued"}'
+        sig = "sha256=" + h.new(b"s3cret", body, hashlib.sha256).hexdigest()
+        self.assertTrue(app.verify_webhook_signature("s3cret", body, sig))
+        self.assertFalse(app.verify_webhook_signature("s3cret", body, "sha256=00"))
+        self.assertFalse(app.verify_webhook_signature("", body, sig))
+
+    def test_handle_webhook_queue_and_snapshot(self):
+        import os, tempfile
+        fd, path = tempfile.mkstemp(suffix=".db"); os.close(fd)
+        old = app.DB; app.DB = path; app._db_ready = False
+        try:
+            c = app.db()
+            payload = {"action": "queued",
+                       "repository": {"full_name": "Opselon/NSE-Platform"},
+                       "workflow_job": {
+                           "id": 42, "name": "build", "workflow_name": "CI",
+                           "run_id": 7, "run_number": 3, "status": "queued",
+                           "head_branch": "feat/x", "labels": ["self-hosted"],
+                           "pull_requests": [{"number": 317}],
+                           "created_at": "2026-12-25T12:00:00Z"}}
+            r = app.handle_webhook(c, "workflow_job", payload, "d1")
+            self.assertEqual(r["queue_depth"], 1)
+            snap = app.queue_snapshot(c)
+            self.assertEqual(snap["queued"][0]["position"], 1)
+            self.assertEqual(snap["prs"][0]["pr_number"], 317)
+            payload["action"] = "completed"
+            payload["workflow_job"]["status"] = "completed"
+            payload["workflow_job"]["conclusion"] = "success"
+            app.handle_webhook(c, "workflow_job", payload, "d2")
+            self.assertEqual(app.queue_snapshot(c)["queue_depth"], 0)
+            c.close()
+        finally:
+            app.DB = old; app._db_ready = False; os.unlink(path)
+
+
 if __name__ == "__main__":
     unittest.main()

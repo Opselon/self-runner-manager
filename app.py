@@ -23,7 +23,7 @@ Accuracy rules (v2):
 - When GitHub is unreachable the payload says so (live.error / source)
   instead of silently presenting local guesses as GitHub truth.
 """
-import csv, gzip, hashlib, io, json, os, re, socket, sqlite3, threading
+import csv, gzip, hashlib, hmac, io, json, os, re, socket, sqlite3, threading
 import time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
@@ -1277,7 +1277,7 @@ def _ts(iso):
     if not iso:
         return None
     try:
-        return int(datetime.datetime.fromisoformat(
+        return int(datetime.fromisoformat(
             iso.replace("Z", "+00:00")).timestamp())
     except Exception:
         return None
