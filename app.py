@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "9.0.0"
+APP_VERSION = "10.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -60,6 +60,7 @@ COST_PER_MIN = float(os.environ.get("RUNNER_COST_PER_MIN_USD", "0.008"))
 # (X-Auth-Token header or ?token=). Unset = previous open behaviour.
 AUTH_TOKEN_FILE = os.environ.get("RUNNER_AUTH_TOKEN_FILE", "")
 SLO_SUCCESS_PCT = float(os.environ.get("RUNNER_SLO_SUCCESS_PCT", "90"))
+RUNNER_MONTHLY_COST_USD = float(os.environ.get("RUNNER_MONTHLY_COST_USD", "0"))
 
 last_req = time.time()
 prev = {}
@@ -1191,6 +1192,26 @@ def workflow_slos(rows, now=None):
     return sorted(out, key=lambda x: (x["met"], -x["decided"]))
 
 
+def capacity_model(busy_pct, queue_p95_min, minutes_30d,
+                   monthly_cost_usd=RUNNER_MONTHLY_COST_USD,
+                   hosted_rate=COST_PER_MIN_USD):
+    """Wave 10: is a second runner worth it? Estimate, labelled as such.
+    Queue relief uses a rough M/M/2 intuition: waits fall to ~35%."""
+    busy_pct = busy_pct or 0
+    queue_p95_min = queue_p95_min or 0
+    pressure = round(min(100, busy_pct * 0.6 +
+                         min(60, queue_p95_min) / 60 * 40), 1)
+    hosted_equiv = round(minutes_30d * hosted_rate, 2)
+    return {"pressure_score": pressure,
+            "busy_pct": busy_pct, "queue_p95_min": queue_p95_min,
+            "recommend_second": bool(busy_pct >= 50 or queue_p95_min >= 30),
+            "projected_queue_p95_min": round(queue_p95_min * 0.35, 1),
+            "hosted_equiv_30d_usd": hosted_equiv,
+            "runner_monthly_cost_usd": monthly_cost_usd or None,
+            "payback": (round(hosted_equiv / monthly_cost_usd, 2)
+                        if monthly_cost_usd else None)}
+
+
 def backfill_steps(c, limit=3):
     """Wave 5: fill step history for recent completed runs from the
     GitHub jobs API, bounded per call so a page load never storms it.
@@ -1600,6 +1621,12 @@ class H(BaseHTTPRequestHandler):
                 score, alerts = health_and_alerts(m, live, a)
                 a["alert_history"] = record_alert_events(c, alerts)
                 a["live_history"] = record_live_sample(c, live, score)
+                a["capacity"] = capacity_model(
+                    a["live_history"].get("busy_snapshot_pct")
+                    if a["live_history"].get("samples_24h", 0) >= 10
+                    else a.get("busy_pct_7d"),
+                    a["live_history"].get("queue_wait_p95_min"),
+                    a["cost"]["minutes_30d"])
                 body = json.dumps({
                     "metrics": m, "samples": samples, "sample_bucket_s": bucket,
                     "jobs": jobs, "running": running,
