@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "16.0.0"
+APP_VERSION = "17.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -1379,7 +1379,12 @@ def api_key_ok(headers):
     return bool(got) and hmac.compare_digest(got, want)
 
 
+_medians_cache = {"t": 0, "v": None}
+
+
 def workflow_medians(c):
+    if _medians_cache["v"] and time.time() - _medians_cache["t"] < 60:
+        return _medians_cache["v"]
     by = {}
     for wf, dur in c.execute(
             "SELECT workflow, duration_min FROM jobs "
@@ -1387,7 +1392,9 @@ def workflow_medians(c):
         by.setdefault(wf, []).append(dur)
     med = {wf: percentile(v, 50) for wf, v in by.items() if v}
     all_d = [d for v in by.values() for d in v]
-    return med, (percentile(all_d, 50) if all_d else 5.0)
+    out = (med, (percentile(all_d, 50) if all_d else 5.0))
+    _medians_cache.update(t=time.time(), v=out)
+    return out
 
 
 def queue_snapshot(c):
@@ -1659,6 +1666,94 @@ def versions_info(c):
            "runner_agent": agent, "os": os_name,
            "kernel": os.uname().release, "tools": tools}
     c.execute("INSERT OR REPLACE INTO kv VALUES('versions',?)",
+              (json.dumps(out),))
+    c.commit()
+    return out
+
+
+def analysis(c):
+    """Precise analytic summary for agents, computed from local DB only
+    (no GitHub calls), cached 10s. Every number states its basis."""
+    now = time.time()
+    row = c.execute("SELECT v FROM kv WHERE k='analysis'").fetchone()
+    if row:
+        cached = json.loads(row[0])
+        if now - cached["ts"] < 10:
+            return cached
+    snap = queue_snapshot(c)
+    out = {"ts": int(now), "basis": "local DB + webhook state, no GitHub poll",
+           "queue": {"running": len(snap["running"]),
+                     "depth": snap["queue_depth"],
+                     "prs_in_flight": len(snap["prs"]),
+                     "last_webhook_age_s": snap["last_webhook_age_s"]}}
+    for label, secs in (("24h", 86400), ("7d", 7 * 86400)):
+        rows = c.execute(
+            "SELECT result, duration_min FROM jobs WHERE start > ?",
+            (now - secs,)).fetchall()
+        decided = [d for r, d in rows if r in ("Succeeded", "Failed")]
+        failed = sum(1 for r, _ in rows if r == "Failed")
+        out[label] = {
+            "jobs": len(rows), "decided": len(decided), "failed": failed,
+            "success_pct": (round(100 * (len(decided) - failed)
+                                  / len(decided), 1) if decided else None),
+            "median_min": percentile(decided, 50) if decided else None,
+            "p95_min": percentile(decided, 95) if decided else None,
+            "throughput_per_hour": round(len(rows) / (secs / 3600), 2)}
+    # Per-workflow precision: n, median, p95, success (30d)
+    by = {}
+    for wf, result, dur in c.execute(
+            "SELECT workflow, result, duration_min FROM jobs "
+            "WHERE start > ? AND result IN ('Succeeded','Failed')",
+            (now - 30 * 86400,)):
+        by.setdefault(wf, []).append((result, dur))
+    out["workflows_30d"] = sorted(
+        ({"workflow": wf, "n": len(v),
+          "success_pct": round(100 * sum(1 for r, _ in v
+                                         if r == "Succeeded") / len(v), 1),
+          "median_min": percentile([d for _, d in v], 50),
+          "p95_min": percentile([d for _, d in v], 95)}
+         for wf, v in by.items() if len(v) >= 3),
+        key=lambda x: -x["n"])[:10]
+    # Bottleneck step (observed completed steps)
+    steps = c.execute(
+        "SELECT step_name, COUNT(*), AVG(duration_s), MAX(duration_s) FROM steps "
+        "WHERE duration_s > 0 GROUP BY step_name HAVING COUNT(*) >= 3 "
+        "ORDER BY AVG(duration_s) DESC LIMIT 5").fetchall()
+    out["slowest_steps"] = [{"step": a, "n": n, "avg_s": round(avg),
+                             "max_s": mx} for a, n, avg, mx in steps]
+    # Failure categories 7d
+    cats = {}
+    for (hint,) in c.execute(
+            "SELECT error_hint FROM jobs WHERE result='Failed' "
+            "AND start > ?", (now - 7 * 86400,)):
+        cats[classify_failure("Failed", hint or "")] = \
+            cats.get(classify_failure("Failed", hint or ""), 0) + 1
+    out["failure_categories_7d"] = cats
+    # Disk + forecast from samples trend
+    inv = disk_inventory(c)
+    out["disk"] = {"pct": inv["disk_pct"], "free": inv["disk_free"],
+                   "top_reason": inv["top_reason"]}
+    pts = c.execute("SELECT ts, disk_used FROM samples WHERE ts > ? "
+                    "AND disk_used > 0 ORDER BY ts",
+                    (now - 86400,)).fetchall()
+    if len(pts) >= 2 and pts[-1][0] > pts[0][0]:
+        rate = (pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0])
+        out["disk"]["growth_bytes_per_day"] = int(rate * 86400)
+        out["disk"]["days_to_full"] = (round(inv["disk_free"] / (rate * 86400), 1)
+                                      if rate > 0 else None)
+    # Verdict lines agents can act on without re-deriving
+    verdict = []
+    if snap["queue_depth"] > 0:
+        verdict.append(f"queue depth {snap['queue_depth']}: queue work, "
+                       "do not wait for idle")
+    if inv["disk_pct"] >= 85:
+        verdict.append(f"disk {inv['disk_pct']}%: check runner_disk / "
+                       "cleanup plan before big builds")
+    if out["24h"]["success_pct"] is not None and out["24h"]["success_pct"] < 80:
+        verdict.append(f"24h success {out['24h']['success_pct']}%: "
+                       "investigate failure categories")
+    out["verdict"] = verdict or ["healthy: queue empty, disk and success OK"]
+    c.execute("INSERT OR REPLACE INTO kv VALUES('analysis',?)",
               (json.dumps(out),))
     c.commit()
     return out
@@ -2089,6 +2184,8 @@ class H(BaseHTTPRequestHandler):
                 elif u.path == "/api/v1/prs":
                     out = {"ts": snap["ts"], "prs": snap["prs"],
                            "queue_depth": snap["queue_depth"]}
+                elif u.path == "/api/v1/analysis":
+                    out = analysis(c)
                 elif u.path == "/api/v1/disk":
                     out = disk_inventory(c, force="refresh" in u.query)
                 elif u.path == "/api/v1/versions":
@@ -2221,7 +2318,7 @@ class H(BaseHTTPRequestHandler):
                 "/api/backup.db", "/api/selftest",
                 "/api/v1/status", "/api/v1/queue", "/api/v1/prs",
                 "/api/v1/events", "/api/v1/disk", "/api/v1/versions",
-                "/api/v1/cleanup-plan", "/api/webhook/github")}
+                "/api/v1/cleanup-plan", "/api/v1/analysis", "/api/webhook/github")}
             body = json.dumps({"openapi": "3.0.3",
                                "info": {"title": "Self Runner Manager",
                                         "version": APP_VERSION},
