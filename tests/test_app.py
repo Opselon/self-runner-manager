@@ -406,5 +406,27 @@ class TestMultiApiKey(unittest.TestCase):
             os.unlink(path)
 
 
+class TestBugfixes(unittest.TestCase):
+    def test_disk_forecast_ignores_pre_cleanup(self):
+        total = 20_000_000_000
+        samples = []
+        # 12h at 95% then cleanup drop, then flat 80% for 12h
+        for h in range(12):
+            samples.append({"ts": h * 3600, "disk_used": int(total * .95)})
+        for h in range(12, 25):
+            samples.append({"ts": h * 3600, "disk_used": int(total * .80)})
+        out = app.disk_forecast(samples, total)
+        self.assertTrue(out is None or out["days_until_full"] is None)
+
+    def test_disk_forecast_growth(self):
+        total = 20_000_000_000
+        samples = [{"ts": h * 3600,
+                    "disk_used": int(total * (.5 + h * .01))}
+                   for h in range(25)]
+        out = app.disk_forecast(samples, total)
+        self.assertIsNotNone(out["days_until_full"])
+        self.assertGreater(out["days_until_full"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

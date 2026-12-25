@@ -1063,23 +1063,41 @@ def version_tuple(v):
 
 
 def disk_forecast(samples, disk_total):
-    """Linear trend of disk_used -> days until full. None when the trend
-    is flat/falling or there is not enough span to trust it."""
+    """Robust trend of disk_used -> days until full.
+
+    Cache downloads/cleanups make raw linear regression scream. Use
+    hourly medians, ignore history before the last big cleanup drop,
+    and compare first-third vs last-third medians. None when there is
+    not enough trustworthy span."""
     pts = [(r["ts"], r["disk_used"]) for r in samples if r.get("disk_used")]
-    if len(pts) < 10 or pts[-1][0] - pts[0][0] < 3600:
+    if len(pts) < 10:
         return None
-    n = len(pts)
-    mx = sum(x for x, _ in pts) / n
-    my = sum(y for _, y in pts) / n
-    den = sum((x - mx) ** 2 for x, _ in pts)
-    if not den:
+    cut = 0
+    for i in range(1, len(pts)):
+        if pts[i - 1][1] - pts[i][1] > 0.05 * disk_total:
+            cut = i
+    pts = pts[cut:]
+    if len(pts) < 10 or pts[-1][0] - pts[0][0] < 6 * 3600:
         return None
-    slope = sum((x - mx) * (y - my) for x, y in pts) / den  # bytes/sec
-    if slope <= 0:
-        return {"bytes_per_day": int(slope * 86400), "days_until_full": None}
+    hours = {}
+    for ts, used in pts:
+        hours.setdefault(ts // 3600, []).append(used)
+    med = [(h * 3600, percentile(v, 50)) for h, v in sorted(hours.items())]
+    if len(med) < 6:
+        return None
+    third = max(1, len(med) // 3)
+    first = percentile([y for _, y in med[:third]], 50)
+    last = percentile([y for _, y in med[-third:]], 50)
+    span_days = (med[-1][0] - med[0][0]) / 86400
+    if span_days <= 0:
+        return None
+    per_day = (last - first) / span_days
+    if per_day <= 0:
+        return {"bytes_per_day": int(per_day), "days_until_full": None}
     remaining = max(0, disk_total - pts[-1][1])
-    return {"bytes_per_day": int(slope * 86400),
-            "days_until_full": round(remaining / (slope * 86400), 1)}
+    return {"bytes_per_day": int(per_day),
+            "days_until_full": round(remaining / per_day, 1),
+            "basis": "hourly medians, post-cleanup window"}
 
 
 def duration_outliers(rows, limit=5):
@@ -2123,6 +2141,17 @@ def build_status_body(rng):
         live["queue_eta_min"] = queue_eta_min(live, a)
         live["steps_backfilled"] = _backfill_async()
         live["queue_reconciled"] = reconcile_queue(c, live)
+        # Local Worker log often lacks the job display name ("—");
+        # GitHub/webhook state knows it. Enrich, never overwrite real.
+        _names = {str(r[0]): r[1] for r in c.execute(
+            "SELECT run_id, job_name FROM queue_items "
+            "WHERE status='in_progress' AND job_name != ''")}
+        _cur = live.get("current") or {}
+        if _cur.get("run_id") and _cur.get("job_name"):
+            _names[str(_cur["run_id"])] = _cur["job_name"]
+        for _rj in ([running] if running else []) + list(running_jobs):
+            if _rj and _rj.get("job") in (None, "", "—"):
+                _rj["job"] = _names.get(str(_rj.get("run_id")), "—")
         cur = live.get("current") or {}
         for st in cur.get("steps_list") or []:
             if st.get("status") == "completed" and st.get("duration_s") is not None:
