@@ -2161,6 +2161,17 @@ def _backfill_async():
     return "scheduled"
 
 
+def _persist_status(rng, body):
+    try:
+        c = db()
+        c.execute("INSERT OR REPLACE INTO kv VALUES(?,?)",
+                  (f"status_cache_{rng}",
+                   json.dumps({"body": body.decode()})))
+        c.commit(); c.close()
+    except Exception:
+        pass
+
+
 def status_body_cached(rng):
     """Stale-while-revalidate: fresh <8s served directly; stale served
     instantly while one background thread rebuilds. Cold computes inline."""
@@ -2174,15 +2185,30 @@ def status_body_cached(rng):
 
             def _refresh():
                 try:
-                    _status_cache[rng] = (time.time(),
-                                          build_status_body(rng))
+                    body = build_status_body(rng)
+                    _status_cache[rng] = (time.time(), body)
+                    _persist_status(rng, body)
                 except Exception:
                     pass
                 _status_refreshing.discard(rng)
             threading.Thread(target=_refresh, daemon=True).start()
         return hit[1]
+    # Cold after scale-to-zero wake: serve last persisted body instantly,
+    # rebuild in background. Only a never-built range computes inline.
+    try:
+        c = db()
+        row = c.execute("SELECT v FROM kv WHERE k=?",
+                        (f"status_cache_{rng}",)).fetchone()
+        c.close()
+        if row:
+            saved = json.loads(row[0])
+            _status_cache[rng] = (0, saved["body"].encode())
+            return status_body_cached(rng)
+    except Exception:
+        pass
     body = build_status_body(rng)
     _status_cache[rng] = (time.time(), body)
+    _persist_status(rng, body)
     return body
 
 
