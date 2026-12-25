@@ -2258,7 +2258,7 @@ def status_body_cached(rng):
 
 
 
-_rate = {}
+_rate_buckets = {}
 _rate_lock = threading.Lock()
 
 
@@ -2267,10 +2267,11 @@ def rate_ok(key, limit=240, window=60):
     now = int(time.time())
     bucket = now // window
     with _rate_lock:
-        for k in [k for k in _rate if k[1] < bucket]:
-            del _rate[k]
-        _rate[(key, bucket)] = _rate.get((key, bucket), 0) + 1
-        return _rate[(key, bucket)] <= limit, max(0, limit - _rate[(key, bucket)])
+        for k in [k for k in _rate_buckets if k[1] < bucket]:
+            del _rate_buckets[k]
+        _rate_buckets[(key, bucket)] = _rate_buckets.get((key, bucket), 0) + 1
+        return (_rate_buckets[(key, bucket)] <= limit,
+                max(0, limit - _rate_buckets[(key, bucket)]))
 
 
 class H(BaseHTTPRequestHandler):
