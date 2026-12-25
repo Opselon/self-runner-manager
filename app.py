@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "11.0.0"
+APP_VERSION = "12.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -850,6 +850,11 @@ def analytics(c, running):
         "outliers": duration_outliers(rows),
         "slos": workflow_slos(rows),
         "job_traffic": job_traffic(c, rows),
+        "cache_steps": [dict(r) for r in c.execute(
+            "SELECT step_name, COUNT(*) n, ROUND(AVG(duration_s)) avg_s, "
+            "MAX(duration_s) max_s FROM steps "
+            "WHERE lower(step_name) LIKE '%cache%' AND duration_s IS NOT NULL "
+            "GROUP BY step_name ORDER BY avg_s DESC LIMIT 6")],
         "recon": (lambda r: {"n": r[0], "avg_abs_diff_min": r[1],
                              "max_abs_diff_min": r[2]} if r else None)(
             c.execute("SELECT COUNT(*), ROUND(AVG(ABS(diff_min)),2), "
@@ -1298,7 +1303,7 @@ def github_live(running, extra_repos=None):
     out = {"state": "busy" if running else "idle", "source": "local",
            "queued": [], "current": None, "checked_at": int(now),
            "error": None, "runner": None, "rate_limit": None,
-           "fleet": [], "runner_update": None,
+           "fleet": [], "runner_update": None, "gh_caches": [],
            "queue_for_runner": None}
     try:
         token = read(TOKEN_FILE).strip()
@@ -1435,6 +1440,18 @@ def github_live(running, extra_repos=None):
     if errors and out["source"] == "github":
         out["error"] = "partial:" + errors[0]
     out["runner_name"] = effective_runner_name()
+    caches = []
+    for repo in repos[:3]:
+        try:
+            res = _gh(f"/repos/{repo}/actions/caches?per_page=1", token)
+            caches.append({"repo": repo,
+                           "total_count": res.get("total_count"),
+                           "total_size_bytes": sum(
+                               x.get("size_in_bytes") or 0
+                               for x in res.get("actions_caches", []))})
+        except Exception:
+            pass
+    out["gh_caches"] = caches
     out["fleet"] = sorted(fleet.values(),
                           key=lambda r: (not r["is_this"], r["name"] or ""))
     try:
