@@ -1200,7 +1200,7 @@ def workflow_slos(rows, now=None):
 
 def capacity_model(busy_pct, queue_p95_min, minutes_30d,
                    monthly_cost_usd=RUNNER_MONTHLY_COST_USD,
-                   hosted_rate=COST_PER_MIN_USD):
+                   hosted_rate=COST_PER_MIN):
     """Wave 10: is a second runner worth it? Estimate, labelled as such.
     Queue relief uses a rough M/M/2 intuition: waits fall to ~35%."""
     busy_pct = busy_pct or 0
