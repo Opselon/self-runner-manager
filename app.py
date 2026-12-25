@@ -2172,6 +2172,7 @@ class H(BaseHTTPRequestHandler):
                                "uptime_s": int(time.time()) - STARTED_AT}).encode()
             self.send_body(body, "application/json; charset=utf-8")
         elif u.path.startswith("/api/v1/"):
+            _t0 = time.time()
             if not api_key_ok(self.headers):
                 self.send_body(b'{"error":"unauthorized"}',
                                "application/json", status=401)
@@ -2247,6 +2248,8 @@ class H(BaseHTTPRequestHandler):
                                    "application/json", status=404)
                     return
                 c.close()
+            out = {**out, "_server_ms": round((time.time() - _t0) * 1000, 1),
+                   "_server_ts": int(time.time())}
             self.send_body(json.dumps(out, ensure_ascii=False).encode(),
                            "application/json; charset=utf-8")
         elif u.path == "/api/status":
