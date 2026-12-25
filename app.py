@@ -23,13 +23,13 @@ Accuracy rules (v2):
 - When GitHub is unreachable the payload says so (live.error / source)
   instead of silently presenting local guesses as GitHub truth.
 """
-import csv, gzip, hashlib, hmac, io, json, os, re, socket, sqlite3, threading
+import csv, gzip, hashlib, hmac, io, json, os, re, shutil, socket, sqlite3, subprocess, threading
 import time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "14.0.0"
+APP_VERSION = "16.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -66,6 +66,7 @@ WEBHOOK_SECRET_FILE = os.environ.get(
 API_KEY_FILE = os.environ.get(
     "RUNNER_API_KEY_FILE", "/etc/runner-status/api-key")
 API_ALLOW_OPEN = os.environ.get("RUNNER_API_ALLOW_OPEN", "") == "1"
+RUNNER_HOME = os.environ.get("RUNNER_HOME", "/home/github-runner")
 
 last_req = time.time()
 prev = {}
@@ -1493,6 +1494,155 @@ def reconcile_queue(c, live):
     return n
 
 
+# --- Wave 16: precise disk inventory, versions, cleanup plan ----------
+CACHE_CATALOG = [
+    # (path, label, kind, needed_for)
+    ("{home}/.cache/trivy", "Trivy DB cache", "cache",
+     "Security scans; re-downloads on next scan"),
+    ("{home}/.cache", "Runner .cache (all)", "cache",
+     "Per-repo build caches; see children"),
+    ("{home}/.cargo", "Cargo registry/git", "cache",
+     "Rust builds; re-downloads crates"),
+    ("{home}/.rustup", "Rust toolchains", "toolchain",
+     "Keep: reinstall is slow and breaks pinned builds"),
+    ("{home}/.npm", "npm cache", "cache", "Node builds"),
+    ("{home}/actions-runner/_work", "Runner _work", "work",
+     "Checkouts + tool cache of current repo"),
+    ("{home}/actions-runner-light/_work", "Light runner _work", "work",
+     "Checkouts of light lane"),
+    ("/var/lib/docker", "Docker data", "docker",
+     "Images/volumes; prune dangling only, never volumes blindly"),
+    ("/var/cache/apt", "APT cache", "cache", "Re-downloadable .deb files"),
+    ("/var/log/journal", "systemd journal", "logs", "Vacuum to 50M is safe"),
+    ("/var/cache/nse-ci", "NSE CI cache", "cache", "NSE lanes"),
+]
+
+
+def classify_cache(label, kind):
+    """Cleanup class: safe_now / on_repo_switch / keep."""
+    if kind == "toolchain":
+        return "keep"
+    if label in ("Trivy DB cache", "APT cache", "systemd journal"):
+        return "safe_now"
+    if kind in ("cache", "work", "docker", "logs"):
+        return "on_repo_switch"
+    return "keep"
+
+
+def disk_inventory(c, force=False):
+    """Precise, cached (5 min) inventory of what eats the runner disk,
+    with the technical reason each item exists."""
+    now = time.time()
+    if not force:
+        row = c.execute("SELECT v FROM kv WHERE k='disk_inventory'").fetchone()
+        if row:
+            cached = json.loads(row[0])
+            if now - cached["ts"] < 300:
+                return cached
+    usage = shutil.disk_usage("/")
+    items = []
+    for tmpl, label, kind, needed in CACHE_CATALOG:
+        path = tmpl.format(home=RUNNER_HOME)
+        exists = os.path.exists(path)
+        size, _n, truncated = dir_size(path) if exists else (0, 0, False)
+        # Children of .cache are the per-repo story; expand them.
+        children = []
+        if label.startswith("Runner .cache") and exists:
+            try:
+                for e in sorted(os.scandir(path), key=lambda x: x.name):
+                    if e.is_dir(follow_symlinks=False):
+                        cs, _cn, ct = dir_size(e.path)
+                        children.append({"name": e.name, "path": e.path,
+                                         "bytes": cs, "truncated": ct})
+            except OSError:
+                pass
+            children.sort(key=lambda x: -x["bytes"])
+        items.append({"label": label, "path": path, "kind": kind,
+                      "bytes": size, "truncated": truncated,
+                      "exists": exists, "needed_for": needed,
+                      "cleanup": classify_cache(label, kind),
+                      "children": children})
+    items.sort(key=lambda x: -x["bytes"])
+    out = {"ts": int(now), "disk_total": usage.total,
+           "disk_used": usage.used, "disk_free": usage.free,
+           "disk_pct": round(100 * usage.used / usage.total, 1),
+           "items": items,
+           "top_reason": (f"{items[0]['label']} is the largest consumer "
+                          f"({items[0]['bytes'] / 1e9:.2f} GB): "
+                          f"{items[0]['needed_for']}") if items else ""}
+    c.execute("INSERT OR REPLACE INTO kv VALUES('disk_inventory',?)",
+              (json.dumps(out),))
+    c.commit()
+    return out
+
+
+def cleanup_plan_from(inv, busy):
+    """What can be reclaimed now vs on repo switch. Plan only — the
+    destructive step stays an explicit operator/script action."""
+    now_items, switch_items, keep_items = [], [], []
+    for it in inv["items"]:
+        if it["label"].startswith("Runner .cache"):
+            continue  # children counted via their own entries below
+        bucket = {"safe_now": now_items, "on_repo_switch": switch_items,
+                  "keep": keep_items}[it["cleanup"]]
+        bucket.append({"label": it["label"], "path": it["path"],
+                       "bytes": it["bytes"], "reason": it["needed_for"]})
+    return {
+        "busy": busy,
+        "disk_free": inv["disk_free"], "disk_pct": inv["disk_pct"],
+        "reclaimable_now_bytes": sum(x["bytes"] for x in now_items),
+        "reclaimable_on_switch_bytes": sum(x["bytes"] for x in switch_items),
+        "safe_now": now_items, "on_repo_switch": switch_items,
+        "keep": keep_items,
+        "policy": ("On repo switch: clean previous repo caches "
+                   "(cargo target, npm, trivy, _work checkouts, docker "
+                   "dangling images); keep toolchains. Never clean "
+                   "caches of a repo with queued/running jobs. "
+                   "No daily prune timers (owner rule)."),
+        "execute": "scripts/runner-repo-switch-clean.sh <prev-repo> "
+                   "(dry-run by default, --yes to apply)"}
+
+
+def versions_info(c):
+    """Exact installed versions (cached 1h), authorized via API key."""
+    now = time.time()
+    row = c.execute("SELECT v FROM kv WHERE k='versions'").fetchone()
+    if row:
+        cached = json.loads(row[0])
+        if now - cached["ts"] < 3600:
+            return cached
+    tools = {}
+    for name, args in (("python3", ["--version"]), ("git", ["--version"]),
+                       ("docker", ["--version"]), ("node", ["--version"]),
+                       ("npm", ["--version"]), ("rustc", ["--version"]),
+                       ("cargo", ["--version"]), ("go", ["version"])):
+        exe = shutil.which(name)
+        if not exe:
+            tools[name] = None
+            continue
+        try:
+            r = subprocess.run([exe] + args, capture_output=True,
+                               text=True, timeout=3)
+            tools[name] = (r.stdout or r.stderr).strip().splitlines()[0]
+        except Exception:
+            tools[name] = None
+    runner_ver, agent = runner_identity()
+    os_name = ""
+    try:
+        for line in open("/etc/os-release"):
+            if line.startswith("PRETTY_NAME="):
+                os_name = line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    out = {"ts": int(now), "app": APP_VERSION, "runner": runner_ver,
+           "runner_agent": agent, "os": os_name,
+           "kernel": os.uname().release, "tools": tools}
+    c.execute("INSERT OR REPLACE INTO kv VALUES('versions',?)",
+              (json.dumps(out),))
+    c.commit()
+    return out
+
+
 def backfill_steps(c, limit=3):
     """Wave 5: fill step history for recent completed runs from the
     GitHub jobs API, bounded per call so a page load never storms it.
@@ -1918,6 +2068,13 @@ class H(BaseHTTPRequestHandler):
                 elif u.path == "/api/v1/prs":
                     out = {"ts": snap["ts"], "prs": snap["prs"],
                            "queue_depth": snap["queue_depth"]}
+                elif u.path == "/api/v1/disk":
+                    out = disk_inventory(c, force="refresh" in u.query)
+                elif u.path == "/api/v1/versions":
+                    out = versions_info(c)
+                elif u.path == "/api/v1/cleanup-plan":
+                    out = cleanup_plan_from(
+                        disk_inventory(c), bool(snap["running"]))
                 elif u.path == "/api/v1/events":
                     lim = min(100, int(parse_qs(u.query).get(
                         "limit", ["20"])[0] or 20))
@@ -2019,6 +2176,8 @@ class H(BaseHTTPRequestHandler):
                 score, alerts = health_and_alerts(m, live, a)
                 a["alert_history"] = record_alert_events(c, alerts)
                 a["live_history"] = record_live_sample(c, live, score)
+                a["disk_inventory"] = disk_inventory(c)
+                a["versions"] = versions_info(c)
                 a["capacity"] = capacity_model(
                     a["live_history"].get("busy_snapshot_pct")
                     if a["live_history"].get("samples_24h", 0) >= 10
@@ -2040,7 +2199,8 @@ class H(BaseHTTPRequestHandler):
                 "/api/metrics", "/api/export.csv", "/api/export.json",
                 "/api/backup.db", "/api/selftest",
                 "/api/v1/status", "/api/v1/queue", "/api/v1/prs",
-                "/api/v1/events", "/api/webhook/github")}
+                "/api/v1/events", "/api/v1/disk", "/api/v1/versions",
+                "/api/v1/cleanup-plan", "/api/webhook/github")}
             body = json.dumps({"openapi": "3.0.3",
                                "info": {"title": "Self Runner Manager",
                                         "version": APP_VERSION},
