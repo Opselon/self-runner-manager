@@ -43,11 +43,15 @@ TOOLS = [
      "description": "Precise queue: running job with ETA to finish, queued "
                     "jobs with position, wait time, ETA to start/finish "
                     "(workflow-median based), grouped PRs.",
-     "inputSchema": {"type": "object", "properties": {}}},
+     "inputSchema": {"type": "object", "properties": {
+         "repo": {"type": "string",
+                  "description": "filter to owner/repo"}}}},
     {"name": "runner_prs",
      "description": "PRs currently in flight on the runner with queued/"
                     "running job counts and ETA to green.",
-     "inputSchema": {"type": "object", "properties": {}}},
+     "inputSchema": {"type": "object", "properties": {
+         "repo": {"type": "string",
+                  "description": "filter to owner/repo"}}}},
     {"name": "runner_events",
      "description": "Recent GitHub webhook events received by the runner "
                     "manager (workflow_job/run, pull_request, ping).",
@@ -78,6 +82,32 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}},
 ]
 
+for _t in TOOLS:
+    _t["annotations"] = {"readOnlyHint": True, "destructiveHint": False,
+                         "idempotentHint": True, "openWorldHint": False}
+    _t["outputSchema"] = {"type": "object"}
+
+RESOURCES = [
+    {"uri": "runner://status", "name": "Runner status",
+     "mimeType": "application/json"},
+    {"uri": "runner://queue", "name": "Runner queue with ETA",
+     "mimeType": "application/json"},
+    {"uri": "runner://analysis", "name": "Runner analysis",
+     "mimeType": "application/json"},
+    {"uri": "runner://disk", "name": "Disk inventory",
+     "mimeType": "application/json"},
+]
+PROMPTS = [
+    {"name": "queue-work",
+     "description": "Decide whether to queue CI work now: read analysis "
+                    "+ queue, never wait for idle.",
+     "arguments": [{"name": "repo", "required": False}]},
+    {"name": "disk-check",
+     "description": "Check disk pressure and the safe cleanup plan "
+                    "before a big build.",
+     "arguments": []},
+]
+
 ROUTES = {"runner_status": "/api/v1/status",
           "runner_queue": "/api/v1/queue",
           "runner_prs": "/api/v1/prs",
@@ -103,6 +133,9 @@ def fetch(path):
 
 
 def call_tool(name, args):
+    if name in ("runner_queue", "runner_prs") and (args or {}).get("repo"):
+        return fetch(ROUTES[name] + "?repo=" +
+                     urllib.request.quote(str(args["repo"]), safe=""))
     if name == "runner_events":
         limit = max(1, min(100, int((args or {}).get("limit") or 20)))
         return fetch(f"/api/v1/events?limit={limit}")
@@ -117,9 +150,10 @@ def handle(req):
     rid = req.get("id")
     if method == "initialize":
         result = {"protocolVersion": "2024-11-05",
-                  "capabilities": {"tools": {}},
+                  "capabilities": {"tools": {}, "resources": {},
+                                   "prompts": {}},
                   "serverInfo": {"name": "self-runner-manager",
-                                 "version": "3.0.0"}}
+                                 "version": "4.0.0"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":
@@ -135,11 +169,51 @@ def handle(req):
                     "source": "webhook-fed API, no GitHub poll"}
             result = {"content": [{"type": "text",
                                    "text": json.dumps(data, ensure_ascii=False)}],
+                      "structuredContent": data if isinstance(data, dict) else {},
                       "isError": False}
         except Exception as e:
             result = {"content": [{"type": "text",
                                    "text": f"error: {type(e).__name__}: {e}"}],
                       "isError": True}
+    elif method == "resources/list":
+        result = {"resources": RESOURCES}
+    elif method == "resources/read":
+        uri = (req.get("params") or {}).get("uri") or ""
+        tool = {"runner://status": "runner_status",
+                "runner://queue": "runner_queue",
+                "runner://analysis": "runner_analysis",
+                "runner://disk": "runner_disk"}.get(uri)
+        if not tool:
+            return {"jsonrpc": "2.0", "id": rid, "error": {
+                "code": -32602, "message": f"unknown resource {uri}"}}
+        try:
+            data = call_tool(tool, {})
+            result = {"contents": [{"uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": json.dumps(data, ensure_ascii=False)}]}
+        except Exception as e:
+            result = {"contents": [{"uri": uri, "mimeType": "text/plain",
+                                    "text": f"error: {e}"}]}
+    elif method == "prompts/list":
+        result = {"prompts": PROMPTS}
+    elif method == "prompts/get":
+        name = (req.get("params") or {}).get("name") or ""
+        repo = ((req.get("params") or {}).get("arguments") or {}).get("repo", "")
+        texts = {
+            "queue-work": "Call runner_analysis then runner_queue"
+                          + (f" for repo {repo}" if repo else "")
+                          + ". Queue the work now with its ETA; never wait "
+                            "for the runner to go idle.",
+            "disk-check": "Call runner_disk and runner_cleanup_plan. "
+                          "Report top reason, reclaimable now vs on repo "
+                          "switch; never delete toolchains or a queued "
+                          "repo's cache."}
+        if name not in texts:
+            return {"jsonrpc": "2.0", "id": rid, "error": {
+                "code": -32602, "message": f"unknown prompt {name}"}}
+        result = {"description": name, "messages": [{
+            "role": "user",
+            "content": {"type": "text", "text": texts[name]}}]}
     elif method == "ping":
         result = {}
     elif rid is None:

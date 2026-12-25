@@ -418,6 +418,14 @@ class TestBugfixes(unittest.TestCase):
         out = app.disk_forecast(samples, total)
         self.assertTrue(out is None or out["days_until_full"] is None)
 
+    def test_rate_ok(self):
+        ok, left = app.rate_ok("testkey", limit=2)
+        self.assertTrue(ok)
+        app.rate_ok("testkey", limit=2)
+        ok, left = app.rate_ok("testkey", limit=2)
+        self.assertFalse(ok)
+        self.assertEqual(left, 0)
+
     def test_disk_forecast_growth(self):
         total = 20_000_000_000
         samples = [{"ts": h * 3600,

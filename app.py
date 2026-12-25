@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "18.0.0"
+APP_VERSION = "19.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -2258,6 +2258,21 @@ def status_body_cached(rng):
 
 
 
+_rate = {}
+_rate_lock = threading.Lock()
+
+
+def rate_ok(key, limit=240, window=60):
+    """Per-key fixed-window limit for /api/v1 (agents poll; cap abuse)."""
+    now = int(time.time())
+    bucket = now // window
+    with _rate_lock:
+        for k in [k for k in _rate if k[1] < bucket]:
+            del _rate[k]
+        _rate[(key, bucket)] = _rate.get((key, bucket), 0) + 1
+        return _rate[(key, bucket)] <= limit, max(0, limit - _rate[(key, bucket)])
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "SelfRunnerManager/" + APP_VERSION
 
@@ -2352,16 +2367,44 @@ class H(BaseHTTPRequestHandler):
                 self.send_body(b'{"error":"unauthorized"}',
                                "application/json", status=401)
                 return
+            _key = hashlib.sha256(
+                (self.headers.get("X-API-Key") or
+                 self.headers.get("Authorization") or "").encode()
+            ).hexdigest()[:16]
+            _ok, _left = rate_ok(_key)
+            if not _ok:
+                self.send_body(b'{"error":"rate_limited"}',
+                               "application/json", status=429,
+                               extra={"Retry-After": "60"})
+                return
             with lock:
                 c = db()
                 snap = queue_snapshot(c)
+                _q = parse_qs(u.query)
+                _repo = (_q.get("repo") or [""])[0]
                 if u.path == "/api/v1/queue":
                     out = snap
+                    if _repo:
+                        out = {**snap,
+                               "running": [x for x in snap["running"]
+                                           if x["repo"] == _repo],
+                               "queued": [x for x in snap["queued"]
+                                          if x["repo"] == _repo],
+                               "prs": [x for x in snap["prs"]
+                                       if x["repo"] == _repo]}
+                        out["queue_depth"] = len(out["queued"])
                 elif u.path == "/api/v1/prs":
-                    out = {"ts": snap["ts"], "prs": snap["prs"],
+                    _prs = [x for x in snap["prs"]
+                            if not _repo or x["repo"] == _repo]
+                    out = {"ts": snap["ts"], "prs": _prs,
                            "queue_depth": snap["queue_depth"]}
                 elif u.path == "/api/v1/analysis":
                     out = analysis(c)
+                    _sec = (_q.get("sections") or [""])[0]
+                    if _sec:
+                        _keep = {x.strip() for x in _sec.split(",")}
+                        out = {k: v for k, v in out.items()
+                               if k in _keep or k in ("ts", "basis")}
                 elif u.path == "/api/v1/disk":
                     out = disk_inventory(c, force="refresh" in u.query)
                 elif u.path == "/api/v1/versions":
@@ -2372,10 +2415,17 @@ class H(BaseHTTPRequestHandler):
                 elif u.path == "/api/v1/events":
                     lim = min(100, int(parse_qs(u.query).get(
                         "limit", ["20"])[0] or 20))
+                    _ev = (_q.get("event") or [""])[0]
+                    _sql = ("SELECT delivery,event,action,repo,ts,summary "
+                            "FROM webhook_events WHERE 1=1")
+                    _args = []
+                    if _ev:
+                        _sql += " AND event=?"; _args.append(_ev)
+                    if _repo:
+                        _sql += " AND repo=?"; _args.append(_repo)
                     out = {"events": [dict(r) for r in c.execute(
-                        "SELECT delivery,event,action,repo,ts,summary "
-                        "FROM webhook_events ORDER BY ts DESC LIMIT ?",
-                        (lim,))]}
+                        _sql + " ORDER BY ts DESC LIMIT ?",
+                        (*_args, lim))]}
                 elif u.path in ("/api/v1/status", "/api/v1/health"):
                     row = c.execute(
                         "SELECT v FROM kv WHERE k='v1_metrics'").fetchone()
@@ -2423,10 +2473,18 @@ class H(BaseHTTPRequestHandler):
                                    "application/json", status=404)
                     return
                 c.close()
+            _etag = '"' + hashlib.sha256(json.dumps(
+                out, sort_keys=True, ensure_ascii=False,
+                default=str).encode()).hexdigest()[:24] + '"'
             out = {**out, "_server_ms": round((time.time() - _t0) * 1000, 1),
                    "_server_ts": int(time.time())}
-            self.send_body(json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode(),
-                           "application/json; charset=utf-8")
+            self.send_body(
+                json.dumps(out, ensure_ascii=False,
+                           separators=(",", ":")).encode(),
+                "application/json; charset=utf-8", etag=_etag,
+                extra={"X-RateLimit-Remaining": str(_left),
+                       "X-Request-Id": hashlib.sha256(
+                           f"{_t0}{_key}".encode()).hexdigest()[:12]})
         elif u.path == "/api/status":
             _r = parse_qs(u.query).get("range", ["86400"])[0]
             rng = {"1h": 3600, "24h": 86400, "7d": 604800, "14d": 1209600,

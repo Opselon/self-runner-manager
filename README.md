@@ -192,6 +192,8 @@ app.py reads the runner's local Worker logs (_diag) for job history and the
 GitHub API (token from a mode-600 file) for live busy/queue/PR data.
 ```
 
+API v1 filters: `queue?repo=owner/repo`, `prs?repo=`, `events?event=&repo=&limit=`, `analysis?sections=queue,verdict`. Responses carry `ETag` (send `If-None-Match` for 304), `X-RateLimit-Remaining` (240/min per key) and `X-Request-Id`. MCP v4 adds `resources/list|read` (`runner://status|queue|analysis|disk`), `prompts/list|get` (`queue-work`, `disk-check`), read-only annotations, output schemas and `structuredContent`.
+
 ## Releases & platforms
 
 Every release publishes per-platform bundles plus a multi-arch Docker
