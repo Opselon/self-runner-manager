@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "17.0.0"
+APP_VERSION = "18.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -2083,6 +2083,110 @@ STATIC = _load_static()
 STARTED_AT = int(time.time())
 
 
+_status_cache = {}  # rng -> (ts, body bytes)
+_status_refreshing = set()
+
+
+def build_status_body(rng):
+    """Full dashboard payload. Expensive (GitHub live + analytics);
+    callers serve it through the SWR cache below."""
+    with lock:
+        c = db()
+        jobs, running, running_jobs, totals = sync_jobs(c)
+        m = metrics(c)
+        samples = [dict(r) for r in c.execute(
+            "SELECT * FROM samples WHERE ts>? ORDER BY ts",
+            (time.time() - rng,))]
+        samples, bucket = downsample(samples)
+        a = analytics(c, running)
+        extra = [running.get("repository")] if running else []
+        extra += [r[0] for r in c.execute(
+            "SELECT DISTINCT repository FROM jobs "
+            "WHERE start > ? LIMIT 6", (time.time() - 14 * 86400,))]
+        live = github_live(running, extra)
+        live["queue_eta_min"] = queue_eta_min(live, a)
+        live["steps_backfilled"] = _backfill_async()
+        live["queue_reconciled"] = reconcile_queue(c, live)
+        cur = live.get("current") or {}
+        for st in cur.get("steps_list") or []:
+            if st.get("status") == "completed" and st.get("duration_s") is not None:
+                c.execute(
+                    "INSERT OR REPLACE INTO steps VALUES(?,?,?,?,?,?,?)",
+                    (str(cur.get("run_id")), cur.get("job_name") or "",
+                     st["name"], cur.get("workflow") or "",
+                     st["duration_s"], st.get("conclusion"),
+                     int(time.time())))
+        c.commit()
+        a["disk_forecast"] = disk_forecast(
+            [dict(r) for r in c.execute(
+                "SELECT ts, disk_used FROM samples "
+                "WHERE ts > ? ORDER BY ts",
+                (time.time() - 7 * 86400,))], m["disk_total"])
+        score, alerts = health_and_alerts(m, live, a)
+        a["alert_history"] = record_alert_events(c, alerts)
+        a["live_history"] = record_live_sample(c, live, score)
+        a["disk_inventory"] = disk_inventory(c)
+        a["versions"] = versions_info(c)
+        a["capacity"] = capacity_model(
+            a["live_history"].get("busy_snapshot_pct")
+            if a["live_history"].get("samples_24h", 0) >= 10
+            else a.get("busy_pct_7d"),
+            a["live_history"].get("queue_wait_p95_min"),
+            a["cost"]["minutes_30d"])
+        body = json.dumps({
+            "metrics": m, "samples": samples, "sample_bucket_s": bucket,
+            "jobs": jobs, "running": running,
+            "running_jobs": running_jobs, "totals": totals,
+            "live": live, "analytics": a,
+            "health": {"score": score, "alerts": alerts}},
+            ensure_ascii=False).encode()
+        c.close()
+    return body
+
+
+def _backfill_async():
+    if _disk_cache.get("backfilling"):
+        return "running"
+    _disk_cache["backfilling"] = True
+
+    def _run():
+        try:
+            cc = db()
+            backfill_steps(cc)
+            cc.close()
+        except Exception:
+            pass
+        _disk_cache["backfilling"] = False
+    threading.Thread(target=_run, daemon=True).start()
+    return "scheduled"
+
+
+def status_body_cached(rng):
+    """Stale-while-revalidate: fresh <8s served directly; stale served
+    instantly while one background thread rebuilds. Cold computes inline."""
+    now = time.time()
+    hit = _status_cache.get(rng)
+    if hit and now - hit[0] < 8:
+        return hit[1]
+    if hit:
+        if rng not in _status_refreshing:
+            _status_refreshing.add(rng)
+
+            def _refresh():
+                try:
+                    _status_cache[rng] = (time.time(),
+                                          build_status_body(rng))
+                except Exception:
+                    pass
+                _status_refreshing.discard(rng)
+            threading.Thread(target=_refresh, daemon=True).start()
+        return hit[1]
+    body = build_status_body(rng)
+    _status_cache[rng] = (time.time(), body)
+    return body
+
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "SelfRunnerManager/" + APP_VERSION
 
@@ -2250,7 +2354,7 @@ class H(BaseHTTPRequestHandler):
                 c.close()
             out = {**out, "_server_ms": round((time.time() - _t0) * 1000, 1),
                    "_server_ts": int(time.time())}
-            self.send_body(json.dumps(out, ensure_ascii=False).encode(),
+            self.send_body(json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode(),
                            "application/json; charset=utf-8")
         elif u.path == "/api/status":
             _r = parse_qs(u.query).get("range", ["86400"])[0]
@@ -2262,58 +2366,9 @@ class H(BaseHTTPRequestHandler):
                 except ValueError:
                     rng = 86400
             rng = min(max(rng, 300), SAMPLE_RETENTION_DAYS * 86400)
-            with lock:
-                c = db()
-                jobs, running, running_jobs, totals = sync_jobs(c)
-                m = metrics(c)
-                samples = [dict(r) for r in c.execute(
-                    "SELECT * FROM samples WHERE ts>? ORDER BY ts",
-                    (time.time() - rng,))]
-                samples, bucket = downsample(samples)
-                a = analytics(c, running)
-                extra = [running.get("repository")] if running else []
-                extra += [r[0] for r in c.execute(
-                    "SELECT DISTINCT repository FROM jobs "
-                    "WHERE start > ? LIMIT 6", (time.time() - 14 * 86400,))]
-                live = github_live(running, extra)
-                live["queue_eta_min"] = queue_eta_min(live, a)
-                live["steps_backfilled"] = backfill_steps(c)
-                live["queue_reconciled"] = reconcile_queue(c, live)
-                cur = live.get("current") or {}
-                for st in cur.get("steps_list") or []:
-                    if st.get("status") == "completed" and st.get("duration_s") is not None:
-                        c.execute(
-                            "INSERT OR REPLACE INTO steps VALUES(?,?,?,?,?,?,?)",
-                            (str(cur.get("run_id")), cur.get("job_name") or "",
-                             st["name"], cur.get("workflow") or "",
-                             st["duration_s"], st.get("conclusion"),
-                             int(time.time())))
-                c.commit()
-                a["disk_forecast"] = disk_forecast(
-                    [dict(r) for r in c.execute(
-                        "SELECT ts, disk_used FROM samples "
-                        "WHERE ts > ? ORDER BY ts",
-                        (time.time() - 7 * 86400,))], m["disk_total"])
-                score, alerts = health_and_alerts(m, live, a)
-                a["alert_history"] = record_alert_events(c, alerts)
-                a["live_history"] = record_live_sample(c, live, score)
-                a["disk_inventory"] = disk_inventory(c)
-                a["versions"] = versions_info(c)
-                a["capacity"] = capacity_model(
-                    a["live_history"].get("busy_snapshot_pct")
-                    if a["live_history"].get("samples_24h", 0) >= 10
-                    else a.get("busy_pct_7d"),
-                    a["live_history"].get("queue_wait_p95_min"),
-                    a["cost"]["minutes_30d"])
-                body = json.dumps({
-                    "metrics": m, "samples": samples, "sample_bucket_s": bucket,
-                    "jobs": jobs, "running": running,
-                    "running_jobs": running_jobs, "totals": totals,
-                    "live": live, "analytics": a,
-                    "health": {"score": score, "alerts": alerts}},
-                    ensure_ascii=False).encode()
-                c.close()
-            self.send_body(body, "application/json; charset=utf-8")
+            body = status_body_cached(rng)
+            self.send_body(body, "application/json; charset=utf-8",
+                           cache="private, max-age=5")
         elif u.path == "/api/openapi.json":
             paths = {p_: {"get": {"summary": p_}} for p_ in (
                 "/healthz", "/api/status", "/api/summary", "/api/jobs",
