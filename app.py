@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "8.1.0"
+APP_VERSION = "9.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -59,6 +59,7 @@ COST_PER_MIN = float(os.environ.get("RUNNER_COST_PER_MIN_USD", "0.008"))
 # Optional: when this file exists, export/metrics/backup need its token
 # (X-Auth-Token header or ?token=). Unset = previous open behaviour.
 AUTH_TOKEN_FILE = os.environ.get("RUNNER_AUTH_TOKEN_FILE", "")
+SLO_SUCCESS_PCT = float(os.environ.get("RUNNER_SLO_SUCCESS_PCT", "90"))
 
 last_req = time.time()
 prev = {}
@@ -846,6 +847,7 @@ def analytics(c, running):
                                            if j["start"] >= now - 30 * 86400)
                                        * COST_PER_MIN, 2)},
         "outliers": duration_outliers(rows),
+        "slos": workflow_slos(rows),
         "recon": (lambda r: {"n": r[0], "avg_abs_diff_min": r[1],
                              "max_abs_diff_min": r[2]} if r else None)(
             c.execute("SELECT COUNT(*), ROUND(AVG(ABS(diff_min)),2), "
@@ -1154,6 +1156,39 @@ def record_live_sample(c, live, score):
             "queue_wait_max_min": max(waits),
             "busy_snapshot_pct": round(
                 100 * sum(1 for r in rows if r["state"] == "busy") / len(rows), 1)}
+
+
+def slo_calc(decided, failed, target_pct=SLO_SUCCESS_PCT):
+    """Wave 9: error budget for a success-rate SLO."""
+    if not decided:
+        return None
+    allowed_rate = max(0.0, 1 - target_pct / 100)
+    allowed = allowed_rate * decided
+    return {"decided": decided, "failed": failed,
+            "success_pct": round(100 * (decided - failed) / decided, 1),
+            "target_pct": target_pct,
+            "budget_left": round(allowed - failed, 1),
+            "burn_rate": round((failed / decided) / allowed_rate, 2)
+            if allowed_rate else None,
+            "met": failed <= allowed}
+
+
+def workflow_slos(rows, now=None):
+    now = now or time.time()
+    by = {}
+    for j in rows:
+        if j["start"] < now - 30 * 86400:
+            continue
+        if j["result"] in ("Succeeded", "Failed"):
+            d = by.setdefault(j["workflow"], [0, 0])
+            d[0] += 1
+            d[1] += j["result"] == "Failed"
+    out = []
+    for wf, (decided, failed) in by.items():
+        calc = slo_calc(decided, failed)
+        if calc:
+            out.append({"workflow": wf, **calc})
+    return sorted(out, key=lambda x: (x["met"], -x["decided"]))
 
 
 def backfill_steps(c, limit=3):
