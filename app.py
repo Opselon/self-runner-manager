@@ -1707,12 +1707,12 @@ def versions_info(c):
 
 def analysis(c):
     """Precise analytic summary for agents, computed from local DB only
-    (no GitHub calls), cached 10s. Every number states its basis."""
+    (no GitHub calls), cached 30s. Every number states its basis."""
     now = time.time()
     row = c.execute("SELECT v FROM kv WHERE k='analysis'").fetchone()
     if row:
         cached = json.loads(row[0])
-        if now - cached["ts"] < 10:
+        if now - cached["ts"] < 30:
             return cached
     snap = queue_snapshot(c)
     out = {"ts": int(now), "basis": "local DB + webhook state, no GitHub poll",
