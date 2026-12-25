@@ -1537,14 +1537,16 @@ def disk_inventory(c, force=False):
     cached = json.loads(row[0]) if row else None
     if cached and not force and now - cached["ts"] < 300:
         return cached
-    if not force:
+    if not _disk_cache.get("inv_scanning"):  # async; force bypasses TTL
         # Scan in background; never block an API/MCP call on du.
         if not _disk_cache.get("inv_refreshing"):
             _disk_cache["inv_refreshing"] = True
             def _scan():
                 try:
                     cc = db()
+                    _disk_cache["inv_scanning"] = True
                     disk_inventory(cc, force=True)
+                    _disk_cache["inv_scanning"] = False
                     cc.close()
                 except Exception:
                     pass
