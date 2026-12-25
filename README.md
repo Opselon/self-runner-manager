@@ -192,6 +192,23 @@ app.py reads the runner's local Worker logs (_diag) for job history and the
 GitHub API (token from a mode-600 file) for live busy/queue/PR data.
 ```
 
+## Releases & platforms
+
+Every release publishes per-platform bundles plus a multi-arch Docker
+image, so any runner — 2 cores or 16, 4GB RAM or 64GB — can use it:
+
+| Platform | Bundle | Service integration |
+|---|---|---|
+| Linux amd64 / arm64 | `...-linux-amd64.tar.gz` / `...-linux-arm64.tar.gz` | systemd socket activation (scale-to-zero) via `install.sh` |
+| macOS arm64 / x64 | `...-macos-arm64.tar.gz` / `...-macos-x64.tar.gz` | `run.sh`, or launchd |
+| Windows x64 | `...-windows-x64.tar.gz` | `run.bat`, or NSSM service |
+| Docker | `ghcr.io/opselon/self-runner-manager:latest` | `docker run -p 8080:8080 -v srm-data:/data -e RUNNER_REPO=your-org/your-repo ghcr.io/opselon/self-runner-manager` |
+
+The app is stdlib-only Python 3.10+; bundles differ only in launcher.
+Configuration is fully env-driven (`config.example.env`): repos, runner
+name/dir, quota, timezone offset, SLO target, cost rates — nothing is
+hardcoded to one server. Checksums in `SHA256SUMS.txt` per release.
+
 ## Install
 
 On the runner server, as root:

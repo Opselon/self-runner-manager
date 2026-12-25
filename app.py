@@ -2594,7 +2594,10 @@ def idle_watchdog():
 
 
 if __name__ == "__main__":
-    threading.Thread(target=idle_watchdog, daemon=True).start()
+    # Idle exit is for systemd socket activation (scale-to-zero) only;
+    # RUNNER_IDLE_EXIT=0 disables it (Docker/macOS/Windows runs).
+    if IDLE_EXIT > 0 and os.environ.get("LISTEN_FDS"):
+        threading.Thread(target=idle_watchdog, daemon=True).start()
     if os.environ.get("LISTEN_FDS"):
         sock = socket.fromfd(3, socket.AF_INET, socket.SOCK_STREAM)
         srv = ThreadingHTTPServer(("0.0.0.0", 80), H, bind_and_activate=False)

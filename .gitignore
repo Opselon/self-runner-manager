@@ -7,3 +7,4 @@ token
 config.env
 .env
 *.bak*
+dist/
