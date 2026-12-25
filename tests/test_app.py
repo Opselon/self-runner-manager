@@ -387,5 +387,24 @@ class TestWave17(unittest.TestCase):
         app.DB = self._old_db
 
 
+class TestMultiApiKey(unittest.TestCase):
+    def test_each_line_is_a_separate_key(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write("# master\nkey-master\n\nkey-arshavin\n")
+            path = f.name
+        old = app.API_KEY_FILE
+        app.API_KEY_FILE = path
+        try:
+            self.assertTrue(app.api_key_ok({"X-API-Key": "key-master"}))
+            self.assertTrue(app.api_key_ok(
+                {"Authorization": "Bearer key-arshavin"}))
+            self.assertFalse(app.api_key_ok({"X-API-Key": "nope"}))
+            self.assertFalse(app.api_key_ok({}))
+        finally:
+            app.API_KEY_FILE = old
+            os.unlink(path)
+
+
 if __name__ == "__main__":
     unittest.main()

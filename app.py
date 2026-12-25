@@ -1366,17 +1366,32 @@ def handle_webhook(c, event, payload, delivery):
                         if current else None)}
 
 
+def api_keys():
+    """Configured API keys: one per line in API_KEY_FILE ('#' comments
+    and blank lines ignored). Multiple lines = multiple independently
+    revocable keys (e.g. a separate read-only key per person/agent);
+    every /api/v1/* endpoint is GET-only, so any key is read-only."""
+    keys = []
+    for line in read(API_KEY_FILE).splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            keys.append(line)
+    return keys
+
+
 def api_key_ok(headers):
     """Wave 14: API-key auth for /api/v1/*. Fail closed when no key is
     configured, unless RUNNER_API_ALLOW_OPEN=1 (local dev only)."""
-    want = read(API_KEY_FILE).strip()
-    if not want:
+    keys = api_keys()
+    if not keys:
         return API_ALLOW_OPEN
     got = headers.get("X-API-Key") or ""
     auth = headers.get("Authorization") or ""
     if auth.startswith("Bearer "):
         got = auth[7:]
-    return bool(got) and hmac.compare_digest(got, want)
+    if not got:
+        return False
+    return any(hmac.compare_digest(got, want) for want in keys)
 
 
 _medians_cache = {"t": 0, "v": None}
