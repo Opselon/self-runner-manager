@@ -21,6 +21,16 @@ import urllib.request
 
 BASE = os.environ.get("RUNNER_API_BASE", "https://runner.zarvunoe.ir").rstrip("/")
 KEY = os.environ.get("RUNNER_API_KEY", "")
+if not KEY:
+    for _p in (os.environ.get("RUNNER_API_KEY_FILE", ""),
+               os.path.expanduser("~/.config/self-runner-manager/api-key"),
+               "/etc/runner-status/api-key"):
+        try:
+            KEY = open(_p).read().strip()
+            if KEY:
+                break
+        except OSError:
+            pass
 
 TOOLS = [
     {"name": "runner_status",
@@ -42,6 +52,19 @@ TOOLS = [
                     "manager (workflow_job/run, pull_request, ping).",
      "inputSchema": {"type": "object", "properties": {
          "limit": {"type": "integer", "default": 20, "maximum": 100}}}},
+    {"name": "runner_disk",
+     "description": "Precise disk inventory: every cache/toolchain/work "
+                    "dir with bytes, why it exists, cleanup class "
+                    "(safe_now/on_repo_switch/keep), top reason disk fills.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "runner_versions",
+     "description": "Exact installed versions: runner agent, app, OS, "
+                    "kernel, python/git/docker/node/npm/rustc/cargo/go.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "runner_cleanup_plan",
+     "description": "Reclaimable bytes now vs on repo switch, itemised "
+                    "with reasons and the cleanup policy. Plan only.",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "runner_health",
      "description": "Health view: same payload as runner_status, for "
                     "liveness checks before queueing work.",
@@ -51,7 +74,10 @@ TOOLS = [
 ROUTES = {"runner_status": "/api/v1/status",
           "runner_queue": "/api/v1/queue",
           "runner_prs": "/api/v1/prs",
-          "runner_health": "/api/v1/health"}
+          "runner_health": "/api/v1/health",
+          "runner_disk": "/api/v1/disk",
+          "runner_versions": "/api/v1/versions",
+          "runner_cleanup_plan": "/api/v1/cleanup-plan"}
 
 
 def fetch(path):
@@ -79,7 +105,7 @@ def handle(req):
         result = {"protocolVersion": "2024-11-05",
                   "capabilities": {"tools": {}},
                   "serverInfo": {"name": "self-runner-manager",
-                                 "version": "1.0.0"}}
+                                 "version": "2.0.0"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":

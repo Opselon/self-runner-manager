@@ -144,6 +144,23 @@ read `/api/v1/queue`, see position and ETA, and let the runner drain it.
           "RUNNER_API_KEY": "<your key>"}}}}
 ```
 
+### Disk, versions, cleanup (wave 16)
+
+`GET /api/v1/disk` — precise inventory of every cache/toolchain/work dir
+(bytes, why it exists, cleanup class `safe_now` / `on_repo_switch` /
+`keep`, top reason the disk fills). `GET /api/v1/versions` — exact
+runner/app/OS/kernel/tool versions. `GET /api/v1/cleanup-plan` —
+reclaimable bytes now vs on repo switch, itemised. MCP mirrors these as
+`runner_disk`, `runner_versions`, `runner_cleanup_plan`.
+
+**Repo-switch policy:** when a repo's work finishes and the next repo
+arrives, clean the previous repo's caches once
+(`scripts/runner-repo-switch-clean.sh <prev-repo>`, dry-run default,
+refuses under a running job): trivy DB, per-repo cargo target/npm,
+`_work` checkouts, apt/journal, docker dangling images. Keep toolchains.
+No daily prune timers. The 19GB disk fills because caches from every
+repo accumulate; switching without cleaning is the bug.
+
 ## How it works
 
 ```

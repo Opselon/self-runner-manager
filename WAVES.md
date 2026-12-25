@@ -14,7 +14,8 @@ disk forecast, outliers, OpenAPI/selftest · v5 step backfill ·
 v6 duration reconciliation · v7 alert history · v8 live snapshots ·
 v9 SLOs · v10 capacity model · v11 job traffic · v12 cache effectiveness ·
 v13 webhook receiver · v14 API v1 + key auth · v15 MCP server
-(wave 21 webhook pulled forward on owner order).
+(wave 21 webhook pulled forward on owner order) · v16 disk/versions/
+cleanup-plan + MCP v2 + repo-switch cache policy.
 
 | Wave | Scope |
 |---|---|

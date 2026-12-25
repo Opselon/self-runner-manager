@@ -188,6 +188,10 @@ img,canvas,svg{max-width:100%}
   <div class="card"><h3>{{k289}}</h3><div id="capacity" class="mut" style="font-size:13px;line-height:2">…</div></div>
 </div>
 <div class="grid2" style="margin-top:14px">
+  <div class="card"><h3>{{k303}}</h3><div id="diskInv" class="mut" style="font-size:13px;line-height:2">…</div></div>
+  <div class="card"><h3>{{k304}}</h3><div id="versions" class="mut" style="font-size:13px;line-height:2">…</div></div>
+</div>
+<div class="grid2" style="margin-top:14px">
   <div class="card"><h3>{{k268}}</h3><div id="slowSteps" class="mut" style="font-size:13px;line-height:2">…</div></div>
 </div>
 
@@ -944,6 +948,13 @@ function render(d){
     `${x.met?'✅':'🔴'} <b style="color:var(--txt)">${esc(x.workflow)}</b> ${faNum(x.success_pct)}%/${faNum(x.target_pct)}% · ${tr('k290')}${faNum(x.budget_left)}${tr('k291')}${faNum(x.burn_rate)}`).join('<br>')||'–';
   const cap=a.capacity||{};
   $('capacity').innerHTML=`<b style="color:var(--txt)">${cap.recommend_second?tr('k296'):tr('k297')}</b><br>${tr('k292')}${faNum(cap.pressure_score)}${tr('k293')}${faNum(cap.queue_p95_min)}${tr('k294')}${faNum(cap.projected_queue_p95_min)}${tr('k295')}`;
+  const di=a.disk_inventory||{items:[]};
+  $('diskInv').innerHTML=`<b style="color:var(--txt)">${faNum(di.disk_pct)}% · ${fmtB(di.disk_free)} free</b><br>`+
+    (di.items||[]).filter(x=>x.bytes>0).slice(0,8).map(x=>
+      `${x.cleanup==='safe_now'?'🟢':x.cleanup==='keep'?'🔒':'🟠'} <b style="color:var(--txt)">${esc(x.label)}</b> ${fmtB(x.bytes)} <span class="mut">${tr(x.cleanup==='safe_now'?'k305':x.cleanup==='keep'?'k307':'k306')}</span>`).join('<br>');
+  const v=a.versions||{tools:{}};
+  $('versions').innerHTML=`runner <b style="color:var(--txt)">${esc(v.runner||'–')}</b> · app ${esc(v.app||'–')}<br>`+
+    Object.entries(v.tools||{}).filter(([,x])=>x).map(([k,x])=>`<span class="ltr">${esc(k)}: ${esc(x)}</span>`).join('<br>');
   $('slowSteps').innerHTML=(a.slowest_steps||[]).map(st=>
     `<b style="color:var(--txt)">${esc(st.step_name)}</b> · ${tr('k269')}${faNum(st.avg_s)}${tr('k270')}${faNum(st.max_s)}${tr('k271')}${faNum(st.n)}`).join('<br>')||'–';
   renderLive(d);renderInsights(d);renderWave4(d);

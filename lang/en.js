@@ -329,5 +329,12 @@ window.I18N=window.I18N||{};window.I18N.en={
  "k299": " ↑",
  "k300": "GitHub caches: ",
  "k301": " caches · ",
- "k302": "Cache steps: "
+ "k302": "Cache steps: ",
+ "k303": "Disk & cache — why it fills",
+ "k304": "Versions (exact)",
+ "k305": "safe now",
+ "k306": "on repo switch",
+ "k307": "keep",
+ "k308": "API / MCP for agents",
+ "k309": "webhook-fed · queue+ETA · key auth"
 };

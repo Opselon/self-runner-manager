@@ -346,5 +346,26 @@ class TestWaves13to14(unittest.TestCase):
             app.DB = old; app._db_ready = False; os.unlink(path)
 
 
+class TestWave16(unittest.TestCase):
+    def test_classify_cache(self):
+        self.assertEqual(app.classify_cache("Rust toolchains", "toolchain"), "keep")
+        self.assertEqual(app.classify_cache("Trivy DB cache", "cache"), "safe_now")
+        self.assertEqual(app.classify_cache("Cargo registry/git", "cache"),
+                         "on_repo_switch")
+
+    def test_cleanup_plan(self):
+        inv = {"disk_free": 100, "disk_pct": 90, "items": [
+            {"label": "Trivy DB cache", "path": "/x/trivy", "bytes": 50,
+             "cleanup": "safe_now", "needed_for": "scans"},
+            {"label": "Cargo registry/git", "path": "/x/cargo", "bytes": 70,
+             "cleanup": "on_repo_switch", "needed_for": "rust"},
+            {"label": "Rust toolchains", "path": "/x/rustup", "bytes": 90,
+             "cleanup": "keep", "needed_for": "keep"}]}
+        plan = app.cleanup_plan_from(inv, busy=True)
+        self.assertEqual(plan["reclaimable_now_bytes"], 50)
+        self.assertEqual(plan["reclaimable_on_switch_bytes"], 70)
+        self.assertTrue(plan["busy"])
+
+
 if __name__ == "__main__":
     unittest.main()
