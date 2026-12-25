@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "13.0.0"
+APP_VERSION = "14.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -1350,6 +1350,85 @@ def handle_webhook(c, event, payload, delivery):
                         if current else None)}
 
 
+def api_key_ok(headers):
+    """Wave 14: API-key auth for /api/v1/*. Fail closed when no key is
+    configured, unless RUNNER_API_ALLOW_OPEN=1 (local dev only)."""
+    want = read(API_KEY_FILE).strip()
+    if not want:
+        return API_ALLOW_OPEN
+    got = headers.get("X-API-Key") or ""
+    auth = headers.get("Authorization") or ""
+    if auth.startswith("Bearer "):
+        got = auth[7:]
+    return bool(got) and hmac.compare_digest(got, want)
+
+
+def workflow_medians(c):
+    by = {}
+    for wf, dur in c.execute(
+            "SELECT workflow, duration_min FROM jobs "
+            "WHERE result IN ('Succeeded','Failed')"):
+        by.setdefault(wf, []).append(dur)
+    med = {wf: percentile(v, 50) for wf, v in by.items() if v}
+    all_d = [d for v in by.values() for d in v]
+    return med, (percentile(all_d, 50) if all_d else 5.0)
+
+
+def queue_snapshot(c):
+    """Precise queue from webhook state: running + queued with position,
+    wait, median-based ETA to start and to finish, grouped by PR."""
+    now = int(time.time())
+    med, fallback = workflow_medians(c)
+    rows = [dict(r) for r in c.execute(
+        "SELECT * FROM queue_items WHERE status IN "
+        "('queued','waiting','in_progress') "
+        "ORDER BY CASE status WHEN 'in_progress' THEN 0 ELSE 1 END, queued_at")]
+    running = [r for r in rows if r["status"] == "in_progress"]
+    queued = [r for r in rows if r["status"] != "in_progress"]
+    # Remaining time of what is running now (median minus elapsed).
+    ahead = 0.0
+    for r in running:
+        m = med.get(r["workflow"], fallback)
+        elapsed = (now - r["started_at"]) / 60 if r["started_at"] else 0
+        r["elapsed_min"] = round(elapsed, 1)
+        r["median_min"] = m
+        r["eta_finish_min"] = round(max(0.5, m - elapsed), 1)
+        ahead = max(ahead, r["eta_finish_min"])
+    for i, r in enumerate(queued):
+        m = med.get(r["workflow"], fallback)
+        r["position"] = i + 1
+        r["wait_min"] = round((now - r["queued_at"]) / 60, 1) \
+            if r["queued_at"] else None
+        r["median_min"] = m
+        r["eta_start_min"] = round(ahead, 1)
+        r["eta_finish_min"] = round(ahead + m, 1)
+        ahead += m
+    for r in rows:
+        try:
+            r["labels"] = json.loads(r["labels"] or "[]")
+        except Exception:
+            r["labels"] = []
+    prs = {}
+    for r in rows:
+        if r["pr_number"]:
+            key = f"{r['repo']}#{r['pr_number']}"
+            g = prs.setdefault(key, {"repo": r["repo"],
+                                     "pr_number": r["pr_number"],
+                                     "branch": r["branch"], "jobs": 0,
+                                     "running": 0, "queued": 0,
+                                     "eta_finish_min": 0})
+            g["jobs"] += 1
+            g["running" if r["status"] == "in_progress" else "queued"] += 1
+            g["eta_finish_min"] = max(g["eta_finish_min"],
+                                      r.get("eta_finish_min") or 0)
+    last = c.execute("SELECT MAX(ts) FROM webhook_events").fetchone()[0]
+    return {"ts": now, "running": running, "queued": queued,
+            "queue_depth": len(queued),
+            "prs": sorted(prs.values(), key=lambda x: x["eta_finish_min"]),
+            "last_webhook_age_s": (now - last) if last else None,
+            "eta_basis": "workflow median duration (local history)"}
+
+
 def backfill_steps(c, limit=3):
     """Wave 5: fill step history for recent completed runs from the
     GitHub jobs API, bounded per call so a page load never storms it.
@@ -1762,6 +1841,65 @@ class H(BaseHTTPRequestHandler):
                                "runner": RUNNER_NAME,
                                "uptime_s": int(time.time()) - STARTED_AT}).encode()
             self.send_body(body, "application/json; charset=utf-8")
+        elif u.path.startswith("/api/v1/"):
+            if not api_key_ok(self.headers):
+                self.send_body(b'{"error":"unauthorized"}',
+                               "application/json", status=401)
+                return
+            with lock:
+                c = db()
+                snap = queue_snapshot(c)
+                if u.path == "/api/v1/queue":
+                    out = snap
+                elif u.path == "/api/v1/prs":
+                    out = {"ts": snap["ts"], "prs": snap["prs"],
+                           "queue_depth": snap["queue_depth"]}
+                elif u.path == "/api/v1/events":
+                    lim = min(100, int(parse_qs(u.query).get(
+                        "limit", ["20"])[0] or 20))
+                    out = {"events": [dict(r) for r in c.execute(
+                        "SELECT delivery,event,action,repo,ts,summary "
+                        "FROM webhook_events ORDER BY ts DESC LIMIT ?",
+                        (lim,))]}
+                elif u.path in ("/api/v1/status", "/api/v1/health"):
+                    m = metrics(c)
+                    totals = c.execute(
+                        "SELECT COUNT(*), COALESCE(SUM(duration_min),0), "
+                        "SUM(result='Succeeded'), SUM(result='Failed') "
+                        "FROM jobs").fetchone()
+                    out = {
+                        "version": APP_VERSION, "ts": snap["ts"],
+                        "runner": effective_runner_name(),
+                        "state": "busy" if snap["running"] else
+                                 ("queued" if snap["queued"] else "idle"),
+                        "source": "webhook",
+                        "last_webhook_age_s": snap["last_webhook_age_s"],
+                        "current": snap["running"][0] if snap["running"] else None,
+                        "queue_depth": snap["queue_depth"],
+                        "next_eta_start_min": (snap["queued"][0]["eta_start_min"]
+                                               if snap["queued"] else 0),
+                        "prs_in_flight": len(snap["prs"]),
+                        "server": {"hostname": m["hostname"],
+                                   "cpu_pct": m["cpu_pct"],
+                                   "ram_pct": m["ram_pct"],
+                                   "disk_pct": m["disk_pct"],
+                                   "disk_free": m["disk_free"],
+                                   "uptime_s": m["uptime_s"],
+                                   "load": m["load"],
+                                   "traffic_used": m["traffic_used"],
+                                   "traffic_quota": m["traffic_quota"]},
+                        "totals": {"jobs": totals[0],
+                                   "minutes": round(totals[1], 1),
+                                   "success": totals[2] or 0,
+                                   "failed": totals[3] or 0}}
+                else:
+                    c.close()
+                    self.send_body(b'{"error":"not_found"}',
+                                   "application/json", status=404)
+                    return
+                c.close()
+            self.send_body(json.dumps(out, ensure_ascii=False).encode(),
+                           "application/json; charset=utf-8")
         elif u.path == "/api/status":
             _r = parse_qs(u.query).get("range", ["86400"])[0]
             rng = {"1h": 3600, "24h": 86400, "7d": 604800, "14d": 1209600,
@@ -1825,7 +1963,9 @@ class H(BaseHTTPRequestHandler):
             paths = {p_: {"get": {"summary": p_}} for p_ in (
                 "/healthz", "/api/status", "/api/summary", "/api/jobs",
                 "/api/metrics", "/api/export.csv", "/api/export.json",
-                "/api/backup.db", "/api/selftest")}
+                "/api/backup.db", "/api/selftest",
+                "/api/v1/status", "/api/v1/queue", "/api/v1/prs",
+                "/api/v1/events", "/api/webhook/github")}
             body = json.dumps({"openapi": "3.0.3",
                                "info": {"title": "Self Runner Manager",
                                         "version": APP_VERSION},
