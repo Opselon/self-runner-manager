@@ -118,6 +118,8 @@ def db():
           queued_at INTEGER, started_at INTEGER, completed_at INTEGER,
           updated_at INTEGER, html_url TEXT);
         CREATE INDEX IF NOT EXISTS idx_queue_status ON queue_items(status, queued_at);
+        CREATE TABLE IF NOT EXISTS run_pr(
+          run_id TEXT PRIMARY KEY, repo TEXT, pr_number INTEGER, branch TEXT);
         CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
         CREATE INDEX IF NOT EXISTS idx_jobs_start ON jobs(start);""")
         # Migrate pre-v2 databases in place.
@@ -1293,6 +1295,11 @@ def handle_webhook(c, event, payload, delivery):
     if event == "workflow_job":
         job = payload.get("workflow_job") or {}
         prs = job.get("pull_requests") or []
+        if not prs:
+            row = c.execute("SELECT pr_number FROM run_pr WHERE run_id=?",
+                            (str(job.get("run_id") or ""),)).fetchone()
+            if row and row[0]:
+                prs = [{"number": row[0]}]
         item = {
             "job_id": str(job.get("id")), "repo": repo,
             "workflow": job.get("workflow_name") or "",
@@ -1322,6 +1329,14 @@ def handle_webhook(c, event, payload, delivery):
                    "pr": item["pr_number"], "runner": item["runner_name"]}
     elif event == "workflow_run":
         run = payload.get("workflow_run") or {}
+        prs = run.get("pull_requests") or []
+        if prs:
+            c.execute("INSERT OR REPLACE INTO run_pr VALUES(?,?,?,?)",
+                      (str(run.get("id")), repo, prs[0].get("number"),
+                       run.get("head_branch") or ""))
+            c.execute("UPDATE queue_items SET pr_number=? WHERE run_id=? "
+                      "AND pr_number IS NULL",
+                      (prs[0].get("number"), str(run.get("id"))))
         summary = {"workflow": run.get("name"), "status": run.get("status"),
                    "conclusion": run.get("conclusion"),
                    "run_number": run.get("run_number"),
