@@ -370,6 +370,7 @@ class TestWave16(unittest.TestCase):
 class TestWave17(unittest.TestCase):
     def test_analysis_shape(self):
         import tempfile, time as _t
+        self._old_db = app.DB
         app.DB = tempfile.mktemp(suffix=".db")
         c = app.db()
         now = int(_t.time())
@@ -382,6 +383,7 @@ class TestWave17(unittest.TestCase):
         self.assertEqual(out["24h"]["success_pct"], 100.0)
         self.assertIn("verdict", out)
         c.close()
+        app.DB = self._old_db
 
 
 if __name__ == "__main__":
