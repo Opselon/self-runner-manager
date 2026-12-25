@@ -1429,6 +1429,55 @@ def queue_snapshot(c):
             "eta_basis": "workflow median duration (local history)"}
 
 
+def reconcile_queue(c, live):
+    """Seed/repair webhook queue state from a GitHub-API live read, so
+    jobs that started before the webhook existed are not invisible.
+    Webhook rows for the same run are kept (they are fresher)."""
+    if live.get("source") != "github":
+        return 0
+    now = int(time.time())
+    seen_runs = set()
+    items = []
+    cur = live.get("current")
+    if cur and cur.get("run_id"):
+        items.append((cur, "in_progress"))
+    for q in live.get("queued") or []:
+        if q.get("run_id"):
+            items.append((q, "queued"))
+    n = 0
+    for it, status in items:
+        run_id = str(it["run_id"])
+        seen_runs.add(run_id)
+        if c.execute("SELECT 1 FROM queue_items WHERE run_id=? AND "
+                     "status IN ('queued','waiting','in_progress')",
+                     (run_id,)).fetchone():
+            continue
+        wait_s = int((it.get("wait_min") or 0) * 60)
+        c.execute(
+            "INSERT OR REPLACE INTO queue_items VALUES(?,?,?,?,?,?,?,?,?,"
+            "?,?,?,?,?,?,?,?)",
+            (f"gh-{run_id}", it.get("repo") or "", it.get("workflow") or "",
+             it.get("job_name") or it.get("name") or "", run_id,
+             it.get("run_number"), it.get("pr_number"),
+             it.get("branch") or "", status, None,
+             json.dumps(it.get("job_labels") or []),
+             (live.get("runner") or {}).get("name") or "",
+             now - wait_s, now if status == "in_progress" else None,
+             None, now, it.get("html_url") or ""))
+        n += 1
+    # Stale active rows GitHub no longer shows: close them honestly.
+    for job_id, run_id in c.execute(
+            "SELECT job_id, run_id FROM queue_items WHERE status IN "
+            "('queued','waiting','in_progress') AND updated_at < ?",
+            (now - 600,)).fetchall():
+        if run_id not in seen_runs:
+            c.execute("UPDATE queue_items SET status='completed',"
+                      "conclusion='unknown',completed_at=?,updated_at=? "
+                      "WHERE job_id=?", (now, now, job_id))
+    c.commit()
+    return n
+
+
 def backfill_steps(c, limit=3):
     """Wave 5: fill step history for recent completed runs from the
     GitHub jobs API, bounded per call so a page load never storms it.
@@ -1936,6 +1985,7 @@ class H(BaseHTTPRequestHandler):
                 live = github_live(running, extra)
                 live["queue_eta_min"] = queue_eta_min(live, a)
                 live["steps_backfilled"] = backfill_steps(c)
+                live["queue_reconciled"] = reconcile_queue(c, live)
                 cur = live.get("current") or {}
                 for st in cur.get("steps_list") or []:
                     if st.get("status") == "completed" and st.get("duration_s") is not None:
