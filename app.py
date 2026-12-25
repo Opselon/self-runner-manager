@@ -1576,7 +1576,9 @@ def disk_inventory(c, force=False):
             children.sort(key=lambda x: -x["bytes"])
         items.append({"label": label, "path": path, "kind": kind,
                       "bytes": size, "truncated": truncated,
-                      "exists": exists, "needed_for": needed,
+                      "exists": exists,
+                      "readable": os.access(path, os.R_OK | os.X_OK),
+                      "needed_for": needed,
                       "cleanup": classify_cache(label, kind),
                       "children": children})
     items.sort(key=lambda x: -x["bytes"])
