@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "10.0.0"
+APP_VERSION = "11.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -849,6 +849,7 @@ def analytics(c, running):
                                        * COST_PER_MIN, 2)},
         "outliers": duration_outliers(rows),
         "slos": workflow_slos(rows),
+        "job_traffic": job_traffic(c, rows),
         "recon": (lambda r: {"n": r[0], "avg_abs_diff_min": r[1],
                              "max_abs_diff_min": r[2]} if r else None)(
             c.execute("SELECT COUNT(*), ROUND(AVG(ABS(diff_min)),2), "
@@ -1210,6 +1211,38 @@ def capacity_model(busy_pct, queue_p95_min, minutes_30d,
             "runner_monthly_cost_usd": monthly_cost_usd or None,
             "payback": (round(hosted_equiv / monthly_cost_usd, 2)
                         if monthly_cost_usd else None)}
+
+
+def traffic_delta(samples, start, end):
+    """Wave 11: bytes moved during a job from cumulative counters.
+    samples: sorted dicts with ts/rx_total/tx_total. None when the
+    sample coverage does not bracket the job honestly."""
+    if not samples or not start or not end:
+        return None
+    before = [x for x in samples if x["ts"] <= start]
+    after = [x for x in samples if x["ts"] >= end]
+    if not before or not after:
+        return None
+    b, a = before[-1], after[0]
+    if start - b["ts"] > 900 or a["ts"] - end > 900:
+        return None
+    rx, tx = a["rx_total"] - b["rx_total"], a["tx_total"] - b["tx_total"]
+    if rx < 0 or tx < 0:
+        return None
+    return {"rx_bytes": rx, "tx_bytes": tx}
+
+
+def job_traffic(c, rows, limit=10):
+    samples = [dict(r) for r in c.execute(
+        "SELECT ts, rx_total, tx_total FROM samples "
+        "WHERE rx_total > 0 ORDER BY ts")]
+    out = []
+    for j in rows[-limit:]:
+        d = traffic_delta(samples, j["start"], j["end"])
+        if d:
+            out.append({"workflow": j["workflow"], "start": j["start"],
+                        "duration_min": j["duration_min"], **d})
+    return out
 
 
 def backfill_steps(c, limit=3):
