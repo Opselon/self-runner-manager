@@ -1,9 +1,13 @@
 # Self Runner Manager
 
-A very light, bilingual status page for a GitHub Actions **self-hosted runner** —
-live BUSY / IDLE / OFFLINE state, what job it is running right now (with direct
-links to the exact PR and Actions run), queue, resources, traffic quota,
-job analytics and history.
+A professional, webhook-fed manager for GitHub Actions **self-hosted
+runners** — built for businesses, first customer ourselves. Bilingual
+(EN/FA) live dashboard (BUSY/IDLE/OFFLINE, current job with PR/run links,
+step checklist, queue with ETA, resources, traffic, analytics, SLOs,
+capacity model, disk inventory), plus a fast **API v1** and **MCP server**
+so agents see queue position/ETA and queue work instead of waiting for
+the runner to go idle. Stdlib-only Python + SQLite, systemd socket
+activation, scale-to-zero.
 
 **Live instance:** https://runner.zarvunoe.ir
 **Persian README:** [README.fa.md](README.fa.md)
@@ -160,6 +164,23 @@ refuses under a running job): trivy DB, per-repo cargo target/npm,
 `_work` checkouts, apt/journal, docker dangling images. Keep toolchains.
 No daily prune timers. The 19GB disk fills because caches from every
 repo accumulate; switching without cleaning is the bug.
+
+### Analysis + performance (waves 17–18)
+
+`GET /api/v1/analysis` / MCP `runner_analysis`: one-call precise summary —
+queue, 24h/7d success + median + p95 + throughput, per-workflow 30d
+precision, slowest steps, failure categories, disk days-to-full, and
+action verdicts. Every v1 response carries `_server_ms` + `_server_ts`;
+MCP adds `_meta.fetch_ms`.
+
+Measured server time (live, 2026-12-25): queue **1.2ms**, disk/versions
+**1.2ms**, analysis **12ms**, status **15ms** warm. Dashboard
+`/api/status` uses stale-while-revalidate (8s fresh, stale served
+instantly, one background rebuild), the last body is persisted so the
+first paint after a scale-to-zero wake is instant (wake 1.24s end-to-end
+vs 4.9s cold compute), step-history backfill runs off the request path,
+JSON is compact + gzip + ETag. Webhook intake answers 202 in ~40ms with
+zero GitHub calls; queue ETA basis is workflow median duration.
 
 ## How it works
 
