@@ -17,6 +17,7 @@ MCP client config:
 import json
 import os
 import sys
+import time
 import urllib.request
 
 BASE = os.environ.get("RUNNER_API_BASE", "https://runner.zarvunoe.ir").rstrip("/")
@@ -65,6 +66,12 @@ TOOLS = [
      "description": "Reclaimable bytes now vs on repo switch, itemised "
                     "with reasons and the cleanup policy. Plan only.",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "runner_analysis",
+     "description": "Precise analytic summary in one fast call: queue, "
+                    "24h/7d success+median+p95+throughput, per-workflow "
+                    "30d precision, slowest steps, failure categories, "
+                    "disk + days-to-full, action verdicts.",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "runner_health",
      "description": "Health view: same payload as runner_status, for "
                     "liveness checks before queueing work.",
@@ -77,7 +84,8 @@ ROUTES = {"runner_status": "/api/v1/status",
           "runner_health": "/api/v1/health",
           "runner_disk": "/api/v1/disk",
           "runner_versions": "/api/v1/versions",
-          "runner_cleanup_plan": "/api/v1/cleanup-plan"}
+          "runner_cleanup_plan": "/api/v1/cleanup-plan",
+          "runner_analysis": "/api/v1/analysis"}
 
 
 def fetch(path):
@@ -111,14 +119,20 @@ def handle(req):
         result = {"protocolVersion": "2024-11-05",
                   "capabilities": {"tools": {}},
                   "serverInfo": {"name": "self-runner-manager",
-                                 "version": "2.0.0"}}
+                                 "version": "3.0.0"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":
         params = req.get("params") or {}
         try:
+            t0 = time.time()
             data = call_tool(params.get("name") or "",
                              params.get("arguments") or {})
+            if isinstance(data, dict):
+                data["_meta"] = {
+                    "tool": params.get("name"),
+                    "fetch_ms": round((time.time() - t0) * 1000),
+                    "source": "webhook-fed API, no GitHub poll"}
             result = {"content": [{"type": "text",
                                    "text": json.dumps(data, ensure_ascii=False)}],
                       "isError": False}

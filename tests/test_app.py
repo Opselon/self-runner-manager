@@ -367,5 +367,22 @@ class TestWave16(unittest.TestCase):
         self.assertTrue(plan["busy"])
 
 
+class TestWave17(unittest.TestCase):
+    def test_analysis_shape(self):
+        import tempfile, time as _t
+        app.DB = tempfile.mktemp(suffix=".db")
+        c = app.db()
+        now = int(_t.time())
+        c.execute("INSERT INTO jobs VALUES('1','CI','build','r','1','1',"
+                  "'a','push','main',?,?,5.0,'Succeeded',NULL,'','')",
+                  (now - 3600, now - 3300))
+        c.commit()
+        out = app.analysis(c)
+        self.assertEqual(out["24h"]["jobs"], 1)
+        self.assertEqual(out["24h"]["success_pct"], 100.0)
+        self.assertIn("verdict", out)
+        c.close()
+
+
 if __name__ == "__main__":
     unittest.main()
