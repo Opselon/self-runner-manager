@@ -314,5 +314,20 @@ window.I18N=window.I18N||{};window.I18N.en={
  "k284": "Queue wait 24h (snapshots): p95 ",
  "k285": " min · max ",
  "k286": " min · busy ",
- "k287": "% of snapshots (n="
+ "k287": "% of snapshots (n=",
+ "k288": "Workflow SLOs (30d)",
+ "k289": "Capacity / second runner",
+ "k290": "budget left ",
+ "k291": " · burn ×",
+ "k292": "pressure ",
+ "k293": "/100 · queue p95 ",
+ "k294": " min → projected ~",
+ "k295": " min with 2nd runner",
+ "k296": "second runner recommended",
+ "k297": "single runner OK for now",
+ "k298": "Job traffic (latest measured): ↓",
+ "k299": " ↑",
+ "k300": "GitHub caches: ",
+ "k301": " caches · ",
+ "k302": "Cache steps: "
 };

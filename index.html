@@ -184,6 +184,10 @@ img,canvas,svg{max-width:100%}
   <div class="card"><h3>{{k278}}</h3><div id="alertHist" class="mut" style="font-size:13px;line-height:2">…</div></div>
 </div>
 <div class="grid2" style="margin-top:14px">
+  <div class="card"><h3>{{k288}}</h3><div id="slos" class="mut" style="font-size:13px;line-height:2">…</div></div>
+  <div class="card"><h3>{{k289}}</h3><div id="capacity" class="mut" style="font-size:13px;line-height:2">…</div></div>
+</div>
+<div class="grid2" style="margin-top:14px">
   <div class="card"><h3>{{k268}}</h3><div id="slowSteps" class="mut" style="font-size:13px;line-height:2">…</div></div>
 </div>
 
@@ -619,6 +623,16 @@ function renderInsights(d){
     d.running?`${tr('k152')}${esc(d.running.workflow)}${tr('k153')}`:tr('k154'),
     i.success_7d_pct!=null?`${tr('k237')}<b>${faNum(i.success_7d_pct)}${tr('k177')}</b> (${faNum(i.success_7d_n)}${tr('k068')})`:tr('k237')+'–',
     `${tr('k263')}<b>${faNum(d.analytics.busy_pct_7d)}${tr('k177')}</b>`,
+    d.analytics.job_traffic&&d.analytics.job_traffic.length
+      ? (()=>{const j=d.analytics.job_traffic[d.analytics.job_traffic.length-1];
+          return `${tr('k298')}<b>${fmtB(j.rx_bytes)}${tr('k299')}${fmtB(j.tx_bytes)}</b> (${esc(j.workflow)})`;})()
+      : `${tr('k298')}–`,
+    d.live.gh_caches&&d.live.gh_caches.length
+      ? `${tr('k300')}`+d.live.gh_caches.map(c=>`<b>${esc(c.repo.split('/')[1])}</b> ${faNum(c.total_count)}${tr('k301')}${fmtB(c.total_size_bytes)}`).join(' · ')
+      : `${tr('k300')}–`,
+    d.analytics.cache_steps&&d.analytics.cache_steps.length
+      ? `${tr('k302')}`+d.analytics.cache_steps.map(c=>`<b>${esc(c.step_name)}</b> ${faNum(c.avg_s)}s×${faNum(c.n)}`).join(' · ')
+      : `${tr('k302')}–`,
     d.analytics.recon&&d.analytics.recon.n
       ? `${tr('k281')}<b>${faNum(d.analytics.recon.avg_abs_diff_min)}${tr('k282')}${faNum(d.analytics.recon.max_abs_diff_min)}${tr('k283')}${faNum(d.analytics.recon.n)}</b>`
       : `${tr('k281')}–`,
@@ -926,6 +940,10 @@ function render(d){
     `${r.status==='online'?(r.busy?'🟠':'🟢'):'🔴'} <b style="color:var(--txt)">${esc(r.name)}</b> <span class="ltr mut">${esc(r.repo)}</span> <span class="mut">${esc((r.labels||[]).join(', '))}</span>`).join('<br>')||'–';
   $('alertHist').innerHTML=(a.alert_history||[]).slice(0,8).map(e=>
     `${e.state==='started'?'🟠':'✅'} <b style="color:var(--txt)">${esc(e.code)}</b> ${tr(e.state==='started'?'k279':'k280')} <span class="mut">${new Date(e.ts*1000).toLocaleString()}</span>`).join('<br>')||'–';
+  $('slos').innerHTML=(a.slos||[]).map(x=>
+    `${x.met?'✅':'🔴'} <b style="color:var(--txt)">${esc(x.workflow)}</b> ${faNum(x.success_pct)}%/${faNum(x.target_pct)}% · ${tr('k290')}${faNum(x.budget_left)}${tr('k291')}${faNum(x.burn_rate)}`).join('<br>')||'–';
+  const cap=a.capacity||{};
+  $('capacity').innerHTML=`<b style="color:var(--txt)">${cap.recommend_second?tr('k296'):tr('k297')}</b><br>${tr('k292')}${faNum(cap.pressure_score)}${tr('k293')}${faNum(cap.queue_p95_min)}${tr('k294')}${faNum(cap.projected_queue_p95_min)}${tr('k295')}`;
   $('slowSteps').innerHTML=(a.slowest_steps||[]).map(st=>
     `<b style="color:var(--txt)">${esc(st.step_name)}</b> · ${tr('k269')}${faNum(st.avg_s)}${tr('k270')}${faNum(st.max_s)}${tr('k271')}${faNum(st.n)}`).join('<br>')||'–';
   renderLive(d);renderInsights(d);renderWave4(d);

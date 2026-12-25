@@ -11,7 +11,8 @@ Done: v1 bilingual status · v2 accuracy/power · v3 rotation-proof
 discovery, steps, queue ETA, failure reasons, regression, cost ·
 v3.1 effective runner name · v4 fleet, update check, slowest steps,
 disk forecast, outliers, OpenAPI/selftest · v5 step backfill ·
-v6 duration reconciliation · v7 alert history · v8 live snapshots.
+v6 duration reconciliation · v7 alert history · v8 live snapshots ·
+v9 SLOs · v10 capacity model · v11 job traffic · v12 cache effectiveness.
 
 | Wave | Scope |
 |---|---|
@@ -19,10 +20,10 @@ v6 duration reconciliation · v7 alert history · v8 live snapshots.
 | 6 ✅ | Job duration reconciliation: GitHub job time vs local Worker-log time |
 | 7 ✅ | Alert history timeline (transitions recorded, shown in UI) |
 | 8 ✅ | Live snapshots history: queue wait / busy sampled while page open |
-| 9 | Workflow SLOs: success target, error budget burn |
-| 10 | Capacity model: when a second runner pays off (queue wait p95) |
-| 11 | Per-job traffic estimate from sample deltas during the job |
-| 12 | Cache effectiveness: CI cache hit/size trend per workflow |
+| 9 ✅ | Workflow SLOs: success target, error budget burn |
+| 10 ✅ | Capacity model: when a second runner pays off (queue wait p95) |
+| 11 ✅ | Per-job traffic estimate from sample deltas during the job |
+| 12 ✅ | Cache effectiveness: CI cache hit/size trend per workflow |
 | 13 | Flaky-job detection: same workflow+PR fail→pass without code change |
 | 14 | PR-level view: all runs of a PR, total CI time to green |
 | 15 | Branch leaderboard: minutes, failure rate, queue wait by branch |

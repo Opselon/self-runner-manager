@@ -284,5 +284,29 @@ class TestWaves5to8(unittest.TestCase):
         self.assertEqual(cleared, ["disk_high"])
 
 
+class TestWaves9to12(unittest.TestCase):
+    def test_slo_calc(self):
+        r = app.slo_calc(100, 5, 90)
+        self.assertTrue(r["met"]); self.assertEqual(r["budget_left"], 5)
+        self.assertEqual(r["burn_rate"], 0.5)
+        self.assertFalse(app.slo_calc(100, 20, 90)["met"])
+        self.assertIsNone(app.slo_calc(0, 0, 90))
+
+    def test_capacity_model(self):
+        r = app.capacity_model(80, 110, 1000, monthly_cost_usd=10)
+        self.assertTrue(r["recommend_second"])
+        self.assertLess(r["projected_queue_p95_min"], 110)
+        self.assertEqual(r["hosted_equiv_30d_usd"], 8.0)
+        self.assertFalse(app.capacity_model(10, 2, 100)["recommend_second"])
+
+    def test_traffic_delta(self):
+        samples = [{"ts": 0, "rx_total": 100, "tx_total": 50},
+                   {"ts": 600, "rx_total": 1100, "tx_total": 550}]
+        self.assertEqual(app.traffic_delta(samples, 10, 590),
+                         {"rx_bytes": 1000, "tx_bytes": 500})
+        self.assertIsNone(app.traffic_delta(samples, 5000, 5600))
+        self.assertIsNone(app.traffic_delta([], 0, 1))
+
+
 if __name__ == "__main__":
     unittest.main()
