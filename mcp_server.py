@@ -5,13 +5,13 @@ Gives agents instant runner truth without GitHub polling: status, queue
 with per-job ETA, PRs in flight, recent webhook events, jobs history.
 
 Env:
-  RUNNER_API_BASE  default https://runner.zarvunoe.ir
+  RUNNER_API_BASE  default http://127.0.0.1 (your instance URL)
   RUNNER_API_KEY   API key for /api/v1/* (required by the server)
 
 MCP client config:
   {"mcpServers": {"self-runner-manager": {
       "command": "python3", "args": ["/path/to/mcp_server.py"],
-      "env": {"RUNNER_API_BASE": "https://runner.zarvunoe.ir",
+      "env": {"RUNNER_API_BASE": "http://127.0.0.1",
               "RUNNER_API_KEY": "<your key>"}}}}
 """
 import json
@@ -20,7 +20,7 @@ import sys
 import time
 import urllib.request
 
-BASE = os.environ.get("RUNNER_API_BASE", "https://runner.zarvunoe.ir").rstrip("/")
+BASE = os.environ.get("RUNNER_API_BASE", "http://127.0.0.1").rstrip("/")
 KEY = os.environ.get("RUNNER_API_KEY", "")
 if not KEY:
     for _p in (os.environ.get("RUNNER_API_KEY_FILE", ""),

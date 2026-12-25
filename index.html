@@ -549,7 +549,7 @@ function filteredJobs(d){
     (!q||JSON.stringify(j).toLowerCase().includes(q)));
 }
 
-const ghRepo=j=>j.repository||'Opselon/NSE-Platform';
+const ghRepo=j=>j.repository||'';
 const prLink=(repo,num,title)=>num?`<a class="ltr" target="_blank" rel="noopener" href="https://github.com/${esc(repo)}/pull/${num}">PR #${num}${title?' — '+esc(title):''}</a>`:'';
 const runLink=j=>j.run_id?`<a class="ltr" target="_blank" rel="noopener" href="https://github.com/${esc(ghRepo(j))}/actions/runs/${esc(j.run_id)}">run #${esc(j.run_number||j.run_id)}</a>`:'';
 function renderLive(d){
@@ -570,7 +570,7 @@ function renderLive(d){
       `${st.status==='completed'?(st.conclusion==='success'?'✅':st.conclusion==='skipped'?'⏭':'❌'):st.status==='in_progress'?'▶️':'○'} ${esc(st.name)}${st.duration_s!=null?' <span class="ltr mut">'+Math.floor(st.duration_s/60)+':'+String(st.duration_s%60).padStart(2,'0')+'</span>':''}`).join('<br>')+'</div>';
     if(r.stale)h+=`<div class="mut">${tr('k248')}${faNum(r.log_age_s)}${tr('k209')}</div>`;
   }else if(cur){
-    h+=`<div>${esc(cur.workflow)} · ${cur.pr_number?prLink('Opselon/NSE-Platform',cur.pr_number,cur.title):esc(cur.title||'')} · <a class="ltr" target="_blank" rel="noopener" href="${esc(cur.html_url)}">run #${esc(cur.run_number)}</a></div>`;
+    h+=`<div>${esc(cur.workflow)} · ${cur.pr_number?prLink(cur.repository||'',cur.pr_number,cur.title):esc(cur.title||'')} · <a class="ltr" target="_blank" rel="noopener" href="${esc(cur.html_url)}">run #${esc(cur.run_number)}</a></div>`;
   }else{
     const last=d.analytics.last_job;
     h+=`${tr('k126')}${last?tr('k125')+new Date(last.start*1000).toLocaleString(LOCALE,{timeZone:'Asia/Tehran',hour12:false}):''}</div>`;
@@ -579,7 +579,7 @@ function renderLive(d){
   h+=`${tr('k127')}${faNum(q.length)}${tr('k128')}`+
     (L.queue_for_runner!=null&&q.length?` · ${tr('k224')}${faNum(L.queue_for_runner)}${tr('k225')}${faNum(q.length)}`:'')+
     (q.length?'<br>'+q.map(x=>
-    `⏳ ${esc(x.workflow)} · ${x.pr_number?prLink(x.repo||'Opselon/NSE-Platform',x.pr_number,x.title):esc(x.title||'')} · <a class="ltr" target="_blank" rel="noopener" href="${esc(x.html_url)}">run #${esc(x.run_number)}</a> <span class="ltr mut">${esc(x.branch)}</span>`+
+    `⏳ ${esc(x.workflow)} · ${x.pr_number?prLink(x.repo||'',x.pr_number,x.title):esc(x.title||'')} · <a class="ltr" target="_blank" rel="noopener" href="${esc(x.html_url)}">run #${esc(x.run_number)}</a> <span class="ltr mut">${esc(x.branch)}</span>`+
     (x.wait_min!=null?` · ${tr('k220')}${faNum(x.wait_min)}${tr('k221')}`:'')+
     (x.for_this_runner===true?` · <b>${tr('k222')}</b>`:x.for_this_runner===false?` · <span class="mut">${tr('k223')}</span>`:'')).join('<br>'):'')+'</div>';
   if(L.queue_eta_min!=null&&L.state!=='idle')h+=`<div>${tr('k249')}${faNum(L.queue_eta_min)}${tr('k250')}</div>`;

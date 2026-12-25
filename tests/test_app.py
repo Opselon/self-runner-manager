@@ -77,7 +77,7 @@ WORKER_LOG = """[2026-12-24 10:00:00Z INFO Worker] Job message:
 }
 {
   "k": "repository",
-  "v": "Opselon/NSE-Platform"
+  "v": "example-org/example-repo"
 }
 {
   "k": "run_id",
@@ -223,11 +223,12 @@ class TestWave3(unittest.TestCase):
         self.assertEqual(app.extract_error_hint("Error: boom happened"), "boom happened")
 
     def test_filter_queue_stale_and_foreign(self):
-        q = [{"repo": "Opselon/NSE-Platform", "wait_min": 5},
-             {"repo": "Opselon/NexusTradingForexBot", "wait_min": 24000},
-             {"repo": "Opselon/Other", "wait_min": 3}]
+        q = [{"repo": "example-org/example-repo", "wait_min": 5},
+             {"repo": "example-org/other-repo", "wait_min": 24000},
+             {"repo": "example-org/third", "wait_min": 3}]
+        app.REPOS = ["example-org/example-repo"]
         kept, stale = app.filter_queue(q, None, None)
-        self.assertEqual([x["repo"] for x in kept], ["Opselon/NSE-Platform"])
+        self.assertEqual([x["repo"] for x in kept], ["example-org/example-repo"])
         self.assertEqual(stale, 1)
 
     def test_queue_eta_over_expected_not_zero(self):
@@ -324,7 +325,7 @@ class TestWaves13to14(unittest.TestCase):
         try:
             c = app.db()
             payload = {"action": "queued",
-                       "repository": {"full_name": "Opselon/NSE-Platform"},
+                       "repository": {"full_name": "example-org/example-repo"},
                        "workflow_job": {
                            "id": 42, "name": "build", "workflow_name": "CI",
                            "run_id": 7, "run_number": 3, "status": "queued",

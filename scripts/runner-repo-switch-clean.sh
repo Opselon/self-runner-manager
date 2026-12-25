@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Repo-switch cache cleanup for the rotating Geneva runner.
+# Repo-switch cache cleanup for a rotating self-hosted runner.
 # Policy (owner): when a repo's work finishes and the next repo comes,
 # clean the previous repo's caches once — they are why the 19GB disk
 # fills. Keep toolchains. No daily prune timers.
@@ -9,7 +9,7 @@
 #   --yes applies. Refuses while a Runner.Worker is active unless
 #   FORCE=1 (never clean caches under a running job).
 set -euo pipefail
-PREV="${1:?prev repo name, e.g. leadgen-crm-platform}"
+PREV="${1:?prev repo name, e.g. my-repo}"
 APPLY="${2:-}"
 HOME_DIR="${RUNNER_HOME:-/home/github-runner}"
 

@@ -38,9 +38,9 @@ DIAG = os.environ.get("RUNNER_DIAG_DIR", "/home/github-runner/actions-runner/_di
 RUNNER_DIR = os.environ.get("RUNNER_DIR", "/home/github-runner/actions-runner")
 # One repo, or several comma-separated repos sharing this runner.
 REPOS = [r.strip() for r in
-         os.environ.get("RUNNER_REPO", "Opselon/NSE-Platform").split(",") if r.strip()]
+         os.environ.get("RUNNER_REPO", "").split(",") if r.strip()]
 REPO = REPOS[0] if REPOS else ""
-RUNNER_NAME = os.environ.get("RUNNER_NAME", "geneva-runner-nse")
+RUNNER_NAME = os.environ.get("RUNNER_NAME", "")  # empty = read from runner .runner file
 TOKEN_FILE = os.environ.get("RUNNER_TOKEN_FILE", "/etc/runner-status/token")
 QUOTA = int(os.environ.get("RUNNER_QUOTA_BYTES") or
             float(os.environ.get("RUNNER_QUOTA_TB", "5")) * 1000**4)
@@ -1044,7 +1044,7 @@ def _run_item(run, repo, now):
 def filter_queue(queued, me, running):
     """Drop stale (>24h) queued runs and queues of unrelated repos.
     Returns (kept, stale_count)."""
-    keep_repos = {REPO}
+    keep_repos = set(REPOS)
     if running and running.get("repository"):
         keep_repos.add(running["repository"])
     kept, stale = [], 0
@@ -1521,7 +1521,8 @@ CACHE_CATALOG = [
      "Images/volumes; prune dangling only, never volumes blindly"),
     ("/var/cache/apt", "APT cache", "cache", "Re-downloadable .deb files"),
     ("/var/log/journal", "systemd journal", "logs", "Vacuum to 50M is safe"),
-    ("/var/cache/nse-ci", "NSE CI cache", "cache", "NSE lanes"),
+    (os.environ.get("RUNNER_CI_CACHE_DIR", "/var/cache/runner-ci"),
+     "CI cache dir", "cache", "Shared CI cache"),
 ]
 
 

@@ -9,7 +9,6 @@ so agents see queue position/ETA and queue work instead of waiting for
 the runner to go idle. Stdlib-only Python + SQLite, systemd socket
 activation, scale-to-zero.
 
-**Live instance:** https://runner.zarvunoe.ir
 **Persian README:** [README.fa.md](README.fa.md)
 
 ## Features
@@ -144,7 +143,7 @@ read `/api/v1/queue`, see position and ETA, and let the runner drain it.
 ```json
 {"mcpServers": {"self-runner-manager": {
   "command": "python3", "args": ["/path/to/mcp_server.py"],
-  "env": {"RUNNER_API_BASE": "https://runner.zarvunoe.ir",
+  "env": {"RUNNER_API_BASE": "https://runner.example.com",
           "RUNNER_API_KEY": "<your key>"}}}}
 ```
 
