@@ -84,8 +84,14 @@ def fetch(path):
     req = urllib.request.Request(BASE + path, headers={
         "X-API-Key": KEY, "Accept": "application/json",
         "User-Agent": "self-runner-manager-mcp/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read())
+    last = None
+    for _ in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read())
+        except Exception as e:  # scale-to-zero wake / transient close
+            last = e
+    raise last
 
 
 def call_tool(name, args):
