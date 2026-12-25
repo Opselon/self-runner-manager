@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "12.0.0"
+APP_VERSION = "13.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -61,6 +61,11 @@ COST_PER_MIN = float(os.environ.get("RUNNER_COST_PER_MIN_USD", "0.008"))
 AUTH_TOKEN_FILE = os.environ.get("RUNNER_AUTH_TOKEN_FILE", "")
 SLO_SUCCESS_PCT = float(os.environ.get("RUNNER_SLO_SUCCESS_PCT", "90"))
 RUNNER_MONTHLY_COST_USD = float(os.environ.get("RUNNER_MONTHLY_COST_USD", "0"))
+WEBHOOK_SECRET_FILE = os.environ.get(
+    "RUNNER_WEBHOOK_SECRET_FILE", "/etc/runner-status/webhook-secret")
+API_KEY_FILE = os.environ.get(
+    "RUNNER_API_KEY_FILE", "/etc/runner-status/api-key")
+API_ALLOW_OPEN = os.environ.get("RUNNER_API_ALLOW_OPEN", "") == "1"
 
 last_req = time.time()
 prev = {}
@@ -103,6 +108,16 @@ def db():
         CREATE TABLE IF NOT EXISTS live_samples(
           ts INTEGER, state TEXT, queue INTEGER, queue_for_runner INTEGER,
           oldest_wait_min REAL, health INTEGER);
+        CREATE TABLE IF NOT EXISTS webhook_events(
+          delivery TEXT PRIMARY KEY, event TEXT, action TEXT, repo TEXT,
+          ts INTEGER, summary TEXT);
+        CREATE TABLE IF NOT EXISTS queue_items(
+          job_id TEXT PRIMARY KEY, repo TEXT, workflow TEXT, job_name TEXT,
+          run_id TEXT, run_number INTEGER, pr_number INTEGER, branch TEXT,
+          status TEXT, conclusion TEXT, labels TEXT, runner_name TEXT,
+          queued_at INTEGER, started_at INTEGER, completed_at INTEGER,
+          updated_at INTEGER, html_url TEXT);
+        CREATE INDEX IF NOT EXISTS idx_queue_status ON queue_items(status, queued_at);
         CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
         CREATE INDEX IF NOT EXISTS idx_jobs_start ON jobs(start);""")
         # Migrate pre-v2 databases in place.
@@ -1250,6 +1265,91 @@ def job_traffic(c, rows, limit=10):
     return out
 
 
+def verify_webhook_signature(secret, body, signature):
+    """GitHub X-Hub-Signature-256 check, constant-time."""
+    if not secret or not signature or not signature.startswith("sha256="):
+        return False
+    mac = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(mac, signature[7:])
+
+
+def _ts(iso):
+    if not iso:
+        return None
+    try:
+        return int(datetime.datetime.fromisoformat(
+            iso.replace("Z", "+00:00")).timestamp())
+    except Exception:
+        return None
+
+
+def handle_webhook(c, event, payload, delivery):
+    """Wave 13: fast, async state updates from GitHub webhooks.
+    No GitHub API calls here — verify, record, upsert queue, return."""
+    now = int(time.time())
+    action = payload.get("action") or ""
+    repo = (payload.get("repository") or {}).get("full_name") or ""
+    summary = {}
+    if event == "workflow_job":
+        job = payload.get("workflow_job") or {}
+        prs = job.get("pull_requests") or []
+        item = {
+            "job_id": str(job.get("id")), "repo": repo,
+            "workflow": job.get("workflow_name") or "",
+            "job_name": job.get("name") or "",
+            "run_id": str(job.get("run_id") or ""),
+            "run_number": job.get("run_number"),
+            "pr_number": prs[0].get("number") if prs else None,
+            "branch": job.get("head_branch") or "",
+            "status": job.get("status") or action,
+            "conclusion": job.get("conclusion"),
+            "labels": json.dumps(job.get("labels") or []),
+            "runner_name": job.get("runner_name") or "",
+            "queued_at": _ts(job.get("created_at")) or now,
+            "started_at": _ts(job.get("started_at")),
+            "completed_at": _ts(job.get("completed_at")),
+            "updated_at": now, "html_url": job.get("html_url") or ""}
+        prev = c.execute("SELECT queued_at FROM queue_items WHERE job_id=?",
+                         (item["job_id"],)).fetchone()
+        if prev and prev[0]:
+            item["queued_at"] = prev[0]
+        cols = list(item)
+        c.execute(
+            f"INSERT OR REPLACE INTO queue_items({','.join(cols)}) "
+            f"VALUES({','.join('?' * len(cols))})",
+            [item[k] for k in cols])
+        summary = {"job": item["job_name"], "status": item["status"],
+                   "pr": item["pr_number"], "runner": item["runner_name"]}
+    elif event == "workflow_run":
+        run = payload.get("workflow_run") or {}
+        summary = {"workflow": run.get("name"), "status": run.get("status"),
+                   "conclusion": run.get("conclusion"),
+                   "run_number": run.get("run_number"),
+                   "branch": run.get("head_branch")}
+    elif event == "pull_request":
+        pr = payload.get("pull_request") or {}
+        summary = {"pr": pr.get("number"), "title": (pr.get("title") or "")[:120],
+                   "state": pr.get("state"), "merged": pr.get("merged")}
+    elif event == "ping":
+        summary = {"zen": payload.get("zen"), "hook_id": payload.get("hook_id")}
+    c.execute("INSERT OR IGNORE INTO webhook_events VALUES(?,?,?,?,?,?)",
+              (delivery or f"{now}-{event}", event, action, repo, now,
+               json.dumps(summary)))
+    c.execute("DELETE FROM queue_items WHERE status='completed' "
+              "AND completed_at < ?", (now - 7 * 86400,))
+    c.execute("DELETE FROM webhook_events WHERE ts < ?", (now - 30 * 86400,))
+    c.commit()
+    depth = c.execute("SELECT COUNT(*) FROM queue_items "
+                      "WHERE status IN ('queued','waiting')").fetchone()[0]
+    current = c.execute("SELECT job_name, repo FROM queue_items "
+                        "WHERE status='in_progress' ORDER BY started_at "
+                        "LIMIT 1").fetchone()
+    return {"ok": True, "event": event, "action": action, "repo": repo,
+            "queue_depth": depth,
+            "current": ({"job": current[0], "repo": current[1]}
+                        if current else None)}
+
+
 def backfill_steps(c, limit=3):
     """Wave 5: fill step history for recent completed runs from the
     GitHub jobs API, bounded per call so a page load never storms it.
@@ -1615,9 +1715,43 @@ class H(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_POST(self):
-        self.send_response(405)
-        self.send_header("Allow", "GET, HEAD")
-        self.end_headers()
+        global last_req
+        last_req = time.time()
+        u = urlparse(self.path)
+        if u.path != "/api/webhook/github":
+            self.send_body(b'{"error":"not_found"}',
+                           "application/json", status=404)
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 1024 * 1024:
+            self.send_body(b'{"error":"bad_length"}',
+                           "application/json", status=400)
+            return
+        body = self.rfile.read(length)
+        secret = read(WEBHOOK_SECRET_FILE).strip()
+        if not secret:
+            self.send_body(b'{"error":"webhook_not_configured"}',
+                           "application/json", status=503)
+            return
+        if not verify_webhook_signature(
+                secret, body, self.headers.get("X-Hub-Signature-256") or ""):
+            self.send_body(b'{"error":"bad_signature"}',
+                           "application/json", status=401)
+            return
+        try:
+            payload = json.loads(body)
+        except Exception:
+            self.send_body(b'{"error":"bad_json"}',
+                           "application/json", status=400)
+            return
+        with lock:
+            c = db()
+            result = handle_webhook(
+                c, self.headers.get("X-GitHub-Event") or "", payload,
+                self.headers.get("X-GitHub-Delivery") or "")
+            c.close()
+        self.send_body(json.dumps(result).encode(),
+                       "application/json; charset=utf-8", status=202)
 
     def do_GET(self):
         global last_req
