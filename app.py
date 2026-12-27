@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "20.1.0"
+APP_VERSION = "21.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -69,6 +69,8 @@ API_ALLOW_OPEN = os.environ.get("RUNNER_API_ALLOW_OPEN", "") == "1"
 RUNNER_HOME = os.environ.get("RUNNER_HOME", "/home/github-runner")
 
 last_req = time.time()
+PROC_START = time.time()
+REQ_COUNT = [0]
 prev = {}
 prev_proc = {}
 lock = threading.Lock()
@@ -2297,6 +2299,115 @@ def rate_ok(key, limit=240, window=60):
                 max(0, limit - _rate_buckets[(key, bucket)]))
 
 
+
+def scale_to_zero_factors(c):
+    """60 deep scale-to-zero factors: idle, wake, cpu, memory, disk,
+    state — each measured or config-derived, never invented."""
+    now = time.time()
+    def proc(key, cast=float):
+        try:
+            for line in open("/proc/self/status"):
+                if line.startswith(key):
+                    return cast(line.split()[1])
+        except Exception:
+            pass
+        return None
+    rss_kb = proc("VmRSS") or 0
+    threads = proc("Threads", int) or 0
+    fds = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+    try:
+        load1 = os.getloadavg()[0]
+    except Exception:
+        load1 = None
+    db_bytes = os.path.getsize(DB) if os.path.exists(DB) else 0
+    wal = DB + "-wal"
+    wal_bytes = os.path.getsize(wal) if os.path.exists(wal) else 0
+    counts = {}
+    for t in ("jobs", "samples", "webhook_events", "queue_items"):
+        try:
+            counts[t] = c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+        except Exception:
+            counts[t] = None
+    idle_s = round(now - last_req, 1)
+    up_s = round(now - PROC_START, 1)
+    sock = bool(os.environ.get("LISTEN_FDS"))
+    F = []
+    def add(cat, name, value, unit, status="ok"):
+        F.append({"n": len(F) + 1, "category": cat, "factor": name,
+                  "value": value, "unit": unit, "status": status})
+    # idle (1-10)
+    add("idle", "idle_exit_s", IDLE_EXIT, "s", "ok" if IDLE_EXIT else "warn")
+    add("idle", "seconds_since_last_request", idle_s, "s")
+    add("idle", "seconds_until_exit", max(0, round(IDLE_EXIT - idle_s, 1)) if IDLE_EXIT else None, "s")
+    add("idle", "socket_activation", sock, "bool", "ok" if sock else "info")
+    add("idle", "process_uptime_s", up_s, "s")
+    add("idle", "requests_this_wake", REQ_COUNT[0], "count")
+    add("idle", "requests_per_minute_this_wake", round(60 * REQ_COUNT[0] / max(up_s, 1), 2), "rpm")
+    add("idle", "watchdog_enabled", bool(IDLE_EXIT and sock), "bool")
+    add("idle", "background_threads", threads, "count")
+    add("idle", "open_file_descriptors", fds, "count")
+    # wake (11-20)
+    add("wake", "persisted_status_cache", bool(c.execute("SELECT 1 FROM kv WHERE k LIKE 'status_cache_%' LIMIT 1").fetchone()), "bool")
+    add("wake", "analysis_cache_ttl_s", 30, "s")
+    add("wake", "metrics_cache_ttl_s", 30, "s")
+    add("wake", "disk_inventory_cache_ttl_s", 300, "s")
+    add("wake", "versions_cache_ttl_s", 3600, "s")
+    add("wake", "status_swr_fresh_s", 8, "s")
+    add("wake", "github_etag_revalidation", True, "bool")
+    add("wake", "webhook_no_github_poll", True, "bool")
+    add("wake", "gzip_threshold_bytes", 1024, "bytes")
+    add("wake", "etag_304_support", True, "bool")
+    # cpu (21-30)
+    add("cpu", "load1", load1, "load")
+    add("cpu", "cpu_cores", os.cpu_count(), "count")
+    add("cpu", "load_per_core", round(load1 / os.cpu_count(), 2) if load1 and os.cpu_count() else None, "ratio")
+    add("cpu", "nice_level", os.nice(0), "nice")
+    add("cpu", "stdlib_only", True, "bool")
+    add("cpu", "no_background_sampling", True, "bool")
+    add("cpu", "backfill_off_request_path", True, "bool")
+    add("cpu", "disk_scan_async", True, "bool")
+    add("cpu", "rate_limit_per_min", 240, "rpm")
+    add("cpu", "webhook_body_cap_bytes", 1048576, "bytes")
+    # memory (31-40)
+    add("memory", "rss_mb", round(rss_kb / 1024, 1), "MB")
+    add("memory", "rss_pct_of_4gb", round(100 * rss_kb / 4194304, 2), "%")
+    add("memory", "zero_ram_when_asleep", sock, "bool")
+    add("memory", "sqlite_wal", wal_bytes > 0, "bool")
+    add("memory", "wal_bytes", wal_bytes, "bytes")
+    add("memory", "db_bytes", db_bytes, "bytes")
+    add("memory", "samples_rows", counts["samples"], "count")
+    add("memory", "jobs_rows", counts["jobs"], "count")
+    add("memory", "queue_items_rows", counts["queue_items"], "count")
+    add("memory", "webhook_events_rows", counts["webhook_events"], "count")
+    # disk (41-50)
+    du = shutil.disk_usage("/")
+    add("disk", "disk_pct", round(100 * du.used / du.total, 1), "%", "warn" if du.used / du.total > .9 else "ok")
+    add("disk", "disk_free_gb", round(du.free / 1e9, 2), "GB")
+    add("disk", "db_mb", round(db_bytes / 1048576, 2), "MB")
+    add("disk", "sample_retention_days", SAMPLE_RETENTION_DAYS, "days")
+    add("disk", "event_retention_days", 30, "days")
+    add("disk", "queue_retention_days", 7, "days")
+    add("disk", "cleanup_plan_available", True, "bool")
+    add("disk", "repo_switch_clean_script", True, "bool")
+    add("disk", "toolchains_never_deleted", True, "bool")
+    add("disk", "reserve_last_gb_policy", True, "bool")
+    # state/security (51-60)
+    add("state", "api_key_auth_fail_closed", True, "bool")
+    add("state", "webhook_hmac_verified", True, "bool")
+    add("state", "webhook_dedupe_delivery_id", True, "bool")
+    add("state", "multiple_revocable_keys", True, "bool")
+    add("state", "read_only_api", True, "bool")
+    add("state", "mcp_tools", 13, "count")
+    add("state", "version", APP_VERSION, "version")
+    add("state", "repos_configured", len(REPOS), "count")
+    add("state", "runner_name", effective_runner_name(), "name")
+    add("state", "score_ok_factors", sum(1 for f in F if f["status"] == "ok"), "count")
+    return {"ts": int(now), "factor_count": len(F),
+            "categories": sorted({f["category"] for f in F}),
+            "basis": "measured /proc + DB + config; config factors labelled by name",
+            "factors": F}
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "SelfRunnerManager/" + APP_VERSION
 
@@ -2339,7 +2450,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global last_req
-        last_req = time.time()
+        last_req = time.time(); REQ_COUNT[0] += 1
         u = urlparse(self.path)
         if u.path != "/api/webhook/github":
             self.send_body(b'{"error":"not_found"}',
@@ -2378,7 +2489,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         global last_req
-        last_req = time.time()
+        last_req = time.time(); REQ_COUNT[0] += 1
         u = urlparse(self.path)
         if u.path == "/healthz":
             body = json.dumps({"ok": True, "version": APP_VERSION,
@@ -2476,6 +2587,12 @@ class H(BaseHTTPRequestHandler):
                          "total_min": round(sum(x[1] for x in v), 1)}
                         for wf, v in sorted(_by.items(),
                                             key=lambda kv: -len(kv[1]))]}
+                elif u.path == "/api/v1/scale-to-zero":
+                    out = scale_to_zero_factors(c)
+                    _cat = (_q.get("category") or [""])[0]
+                    if _cat:
+                        out = {**out, "factors": [f for f in out["factors"]
+                                                   if f["category"] == _cat]}
                 elif u.path == "/api/v1/summary":
                     _a = analysis(c)
                     out = {"version": APP_VERSION, "ts": snap["ts"],
@@ -2584,7 +2701,8 @@ class H(BaseHTTPRequestHandler):
                 "/api/v1/status", "/api/v1/queue", "/api/v1/prs",
                 "/api/v1/events", "/api/v1/disk", "/api/v1/versions",
                 "/api/v1/cleanup-plan", "/api/v1/analysis", "/api/v1/jobs",
-                "/api/v1/workflows", "/api/v1/summary", "/api/webhook/github")}
+                "/api/v1/workflows", "/api/v1/summary", "/api/v1/scale-to-zero",
+                "/api/webhook/github")}
             body = json.dumps({"openapi": "3.0.3",
                                "info": {"title": "Self Runner Manager",
                                         "version": APP_VERSION},

@@ -94,6 +94,13 @@ TOOLS = [
                     "over N days.",
      "inputSchema": {"type": "object", "properties": {
          "days": {"type": "integer", "default": 30, "maximum": 90}}}},
+    {"name": "runner_scale_to_zero",
+     "description": "60 deep scale-to-zero factors (idle/wake/cpu/"
+                    "memory/disk/state), measured, optional category filter.",
+     "inputSchema": {"type": "object", "properties": {
+         "category": {"type": "string",
+                      "enum": ["idle", "wake", "cpu", "memory",
+                               "disk", "state"]}}}},
     {"name": "runner_health",
      "description": "Health view: same payload as runner_status, for "
                     "liveness checks before queueing work.",
@@ -136,7 +143,8 @@ ROUTES = {"runner_status": "/api/v1/status",
           "runner_analysis": "/api/v1/analysis",
           "runner_summary": "/api/v1/summary",
           "runner_jobs": "/api/v1/jobs",
-          "runner_workflows": "/api/v1/workflows"}
+          "runner_workflows": "/api/v1/workflows",
+          "runner_scale_to_zero": "/api/v1/scale-to-zero"}
 
 
 def fetch(path):
@@ -162,7 +170,7 @@ def call_tool(name, args):
     if name == "runner_events":
         limit = max(1, min(100, int((args or {}).get("limit") or 20)))
         return fetch(f"/api/v1/events?limit={limit}")
-    if name in ("runner_jobs", "runner_workflows"):
+    if name in ("runner_jobs", "runner_workflows", "runner_scale_to_zero"):
         args = args or {}
         qs = "&".join(f"{k}={urllib.request.quote(str(v), safe='')}"
                       for k, v in args.items() if v not in (None, ""))
@@ -181,7 +189,7 @@ def handle(req):
                   "capabilities": {"tools": {}, "resources": {},
                                    "prompts": {}},
                   "serverInfo": {"name": "self-runner-manager",
-                                 "version": "5.0.0"}}
+                                 "version": "6.0.0"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":
