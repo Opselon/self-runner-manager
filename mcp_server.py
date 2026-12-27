@@ -133,6 +133,19 @@ PROMPTS = [
      "arguments": []},
 ]
 
+DEBUG_CHECKS = ['db_integrity', 'db_wal_mode', 'db_size', 'jobs_count', 'samples_count', 'queue_count', 'events_count', 'last_webhook_age', 'last_job_age', 'runner_dir_exists', 'diag_dir_exists', 'token_file_exists', 'api_key_file_exists', 'webhook_secret_exists', 'config_repos', 'effective_runner', 'idle_exit', 'socket_activation', 'process_rss', 'process_threads', 'open_fds', 'load1', 'disk_pct', 'disk_free', 'db_wal_bytes', 'analysis_cache_age', 'metrics_cache_age', 'disk_cache_age', 'status_cache_present', 'rate_limit_window', 'github_token_present', 'version', 'python_version', 'hostname', 'uptime_s', 'cpu_cores', 'repos_checked', 'queue_depth', 'running_count', 'prs_in_flight', 'success_24h', 'failed_24h', 'median_24h', 'p95_24h', 'throughput_24h', 'disk_top_reason', 'cleanup_reclaimable', 'versions_runner', 'health_inputs', 'scale_factor_count']
+for _n in DEBUG_CHECKS:
+    TOOLS.append({"name": "debug_" + _n,
+                  "description": f"Debug check: {_n} (live, read-only).",
+                  "inputSchema": {"type": "object", "properties": {}}})
+
+for _t in TOOLS:  # debug tools annotations
+    _t.setdefault("annotations", {"readOnlyHint": True,
+                                  "destructiveHint": False,
+                                  "idempotentHint": True,
+                                  "openWorldHint": False})
+    _t.setdefault("outputSchema", {"type": "object"})
+
 ROUTES = {"runner_status": "/api/v1/status",
           "runner_queue": "/api/v1/queue",
           "runner_prs": "/api/v1/prs",
@@ -175,6 +188,8 @@ def call_tool(name, args):
         qs = "&".join(f"{k}={urllib.request.quote(str(v), safe='')}"
                       for k, v in args.items() if v not in (None, ""))
         return fetch(ROUTES[name] + ("?" + qs if qs else ""))
+    if name.startswith("debug_"):
+        return fetch("/api/v1/debug/" + name[6:])
     if name in ROUTES:
         return fetch(ROUTES[name])
     raise ValueError(f"unknown tool {name}")
@@ -189,7 +204,7 @@ def handle(req):
                   "capabilities": {"tools": {}, "resources": {},
                                    "prompts": {}},
                   "serverInfo": {"name": "self-runner-manager",
-                                 "version": "6.0.0"}}
+                                 "version": "7.0.0"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":

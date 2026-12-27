@@ -274,6 +274,10 @@ img,canvas,svg{max-width:100%}
   <div class="card"><h3>{{k073}}</h3><div id="diskRows">…</div></div>
 </div>
 
+<h2 id="sec-kpi">KPIs &amp; Scale-to-Zero <span class="mut" style="font-size:12px">(cached 30s)</span></h2>
+<div class="grid" id="kpiGrid"><div class="card">…</div></div>
+<div class="card" style="margin-bottom:14px"><h3>Scale-to-zero factors (60)</h3>
+<div id="scaleFactors" class="mut" style="font-size:12.5px;line-height:2">…</div></div>
 <h2 id="sec-history">{{k074}} <span class="mut" id="filterCount" style="font-size:12px"></span>
   <span class="tools">
     <a class="btn" href="/api/export.csv">⬇ CSV</a>
@@ -282,7 +286,7 @@ img,canvas,svg{max-width:100%}
 </h2>
 <div class="card" style="padding:6px 10px;overflow-x:auto">
 <table><thead><tr><th>{{k075}}</th><th>{{k076}}</th><th>{{k077}}</th><th>{{k078}}</th><th>{{k079}}</th><th>{{k080}}</th></tr></thead>
-<tbody id="rows"><tr><td colspan="6">…</td></tr></tbody></table>
+<tbody id="rows"><tr><td colspan="6">…</td></tr></tbody></table><button class="btn" id="histMore" style="margin:10px;display:none" onclick="window._histLim=(window._histLim||25)+25;render(lastData)">Show more</button>
 </div>
 <nav id="mnav" aria-label="{{k003}}"><a href="#top">{{k081}}</a><a href="#sec-resources">{{k082}}</a><a href="#sec-jobs">{{k083}}</a><a href="#sec-wf">{{k067}}</a><a href="#sec-history">{{k084}}</a></nav>
 <footer>{{k085}}</footer>
@@ -604,7 +608,8 @@ function renderJobs(d){
   drawStacked(a);drawHist(a);drawScatter(a);drawGantt(fj,d.running);
   $('filterCount').textContent=`(${faNum(fj.length)}${tr('k129')}${faNum(d.jobs.length)}${tr('k130')}`;
   const rows=[...(d.running?[{...d.running,result:'Running'}]:[]),...fj];
-  $('rows').innerHTML=rows.map(j=>{
+  window._histRows=rows;const lim=window._histLim||25;
+  $('rows').innerHTML=rows.slice(0,lim).map(j=>{
     const when=new Date(j.start*1000).toLocaleString(LOCALE,{timeZone:'Asia/Tehran',hour12:false});
     const cls=j.result==='Succeeded'?'ok':j.result==='Running'?'run':'fail';
     const lbl=j.result==='Succeeded'?tr('k032'):j.result==='Running'?tr('k131'):j.result;
@@ -613,6 +618,8 @@ function renderJobs(d){
     <td class="ltr">${esc(j.event)}</td><td class="ltr">${j.duration_min} min</td>
     <td><span class="pill ${cls}">${esc(lbl)}</span></td></tr>`}).join('')
     ||tr('k132');
+  const more=document.getElementById('histMore');
+  if(more)more.style.display=rows.length>lim?'inline-block':'none';
 }
 function renderInsights(d){
   const i=d.analytics.insights,m=d.metrics;
@@ -892,6 +899,19 @@ document.querySelectorAll('.card').forEach(cardEl=>{
     a.href=cv.toDataURL('image/png');a.click()};
   const tools=document.createElement('div');tools.className='chart-tools';
   tools.append(p,b);cardEl.append(tools)});
+(async()=>{try{
+  const cached=sessionStorage.getItem('kpiScale');
+  let data=cached?JSON.parse(cached):null;
+  if(!data||Date.now()-data.t>30000){
+    const [k,sc]=await Promise.all([fetch('/api/kpis').then(r=>r.json()),
+      fetch('/api/scale-to-zero').then(r=>r.json())]);
+    data={t:Date.now(),k,sc};sessionStorage.setItem('kpiScale',JSON.stringify(data));}
+  $('kpiGrid').innerHTML=data.k.kpis.map(x=>
+    `<div class="card"><h3>${esc(x.kpi)}</h3><div class="big">${x.value==null?'–':esc(x.value)} <small>${esc(x.unit)}</small></div></div>`).join('');
+  const by={};data.sc.factors.forEach(f=>{(by[f.category]=by[f.category]||[]).push(f)});
+  $('scaleFactors').innerHTML=Object.entries(by).map(([cat,fs])=>
+    `<b>${esc(cat)}</b>: `+fs.map(f=>`${esc(f.factor)}=<b>${f.value==null?'–':esc(f.value)}</b>${esc(f.unit)}`).join(' · ')).join('<br>');
+}catch(e){$('kpiGrid').innerHTML='<div class="card">KPI unavailable</div>'}})();
 $('printBtn').onclick=()=>print();
 $('helpBtn').onclick=()=>{const h=$('helpBox');h.style.display=h.style.display==='block'?'none':'block'};
 addEventListener('keydown',e=>{

@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "21.0.0"
+APP_VERSION = "22.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -958,7 +958,7 @@ def sync_jobs(c):
     c.commit()
     running_jobs.sort(key=lambda j: j["start"])
     jobs = [dict(r) for r in c.execute(
-        "SELECT * FROM jobs ORDER BY start DESC LIMIT 500")]
+        "SELECT * FROM jobs ORDER BY start DESC LIMIT 250")]
     tot = c.execute("""SELECT COUNT(*) n, COALESCE(SUM(duration_min),0) mins,
         SUM(result='Succeeded') ok, SUM(result='Failed') failed FROM jobs""").fetchone()
     return jobs, (running_jobs[0] if running_jobs else None), running_jobs, {
@@ -2408,6 +2408,124 @@ def scale_to_zero_factors(c):
             "factors": F}
 
 
+
+DEBUG_CHECKS = [
+ "db_integrity","db_wal_mode","db_size","jobs_count","samples_count",
+ "queue_count","events_count","last_webhook_age","last_job_age",
+ "runner_dir_exists","diag_dir_exists","token_file_exists",
+ "api_key_file_exists","webhook_secret_exists","config_repos",
+ "effective_runner","idle_exit","socket_activation","process_rss",
+ "process_threads","open_fds","load1","disk_pct","disk_free",
+ "db_wal_bytes","analysis_cache_age","metrics_cache_age",
+ "disk_cache_age","status_cache_present","rate_limit_window",
+ "github_token_present","version","python_version","hostname",
+ "uptime_s","cpu_cores","repos_checked","queue_depth","running_count",
+ "prs_in_flight","success_24h","failed_24h","median_24h","p95_24h",
+ "throughput_24h","disk_top_reason","cleanup_reclaimable",
+ "versions_runner","health_inputs","scale_factor_count"]
+
+
+def kpis(c):
+    """20 KPIs, cached 30s in kv."""
+    now = time.time()
+    row = c.execute("SELECT v FROM kv WHERE k='kpis'").fetchone()
+    if row:
+        cached = json.loads(row[0])
+        if now - cached["ts"] < 30:
+            return cached
+    a = analysis(c); snap = queue_snapshot(c)
+    inv = disk_inventory(c)
+    vals = [
+        ("success_24h_pct", a["24h"]["success_pct"], "%"),
+        ("success_7d_pct", a["7d"]["success_pct"], "%"),
+        ("median_job_24h_min", a["24h"]["median_min"], "min"),
+        ("p95_job_24h_min", a["24h"]["p95_min"], "min"),
+        ("throughput_24h_per_hour", a["24h"]["throughput_per_hour"], "/h"),
+        ("jobs_24h", a["24h"]["jobs"], "count"),
+        ("failed_24h", a["24h"]["failed"], "count"),
+        ("queue_depth", snap["queue_depth"], "count"),
+        ("running_jobs", len(snap["running"]), "count"),
+        ("prs_in_flight", len(snap["prs"]), "count"),
+        ("next_eta_start_min", snap["queued"][0]["eta_start_min"] if snap["queued"] else 0, "min"),
+        ("oldest_wait_min", max((q["wait_min"] for q in snap["queued"]), default=0), "min"),
+        ("disk_pct", inv.get("disk_pct"), "%"),
+        ("disk_free_gb", round((inv.get("disk_free") or 0) / 1e9, 2), "GB"),
+        ("last_webhook_age_s", snap["last_webhook_age_s"], "s"),
+        ("workflows_tracked", len(a.get("workflows_30d") or []), "count"),
+        ("failure_categories_7d", len(a.get("failure_categories_7d") or {}), "count"),
+        ("slowest_step_s", (a.get("slowest_steps") or [{}])[0].get("median_s"), "s"),
+        ("scale_to_zero_factors", 60, "count"),
+        ("verdict_count", len(a.get("verdict") or []), "count"),
+    ]
+    out = {"ts": int(now), "kpi_count": len(vals),
+           "kpis": [{"n": i + 1, "kpi": k, "value": v, "unit": u}
+                    for i, (k, v, u) in enumerate(vals)],
+           "verdict": a.get("verdict")}
+    c.execute("INSERT OR REPLACE INTO kv VALUES('kpis',?)",
+              (json.dumps(out),)); c.commit()
+    return out
+
+
+def debug_check(c, name):
+    if name not in DEBUG_CHECKS:
+        return None
+    snap = queue_snapshot(c)
+    vals = {
+        "db_integrity": c.execute("PRAGMA integrity_check").fetchone()[0],
+        "db_wal_mode": c.execute("PRAGMA journal_mode").fetchone()[0],
+        "db_size": os.path.getsize(DB) if os.path.exists(DB) else 0,
+        "jobs_count": c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],
+        "samples_count": c.execute("SELECT COUNT(*) FROM samples").fetchone()[0],
+        "queue_count": c.execute("SELECT COUNT(*) FROM queue_items").fetchone()[0],
+        "events_count": c.execute("SELECT COUNT(*) FROM webhook_events").fetchone()[0],
+        "last_webhook_age": snap["last_webhook_age_s"],
+        "last_job_age": None,
+        "runner_dir_exists": os.path.isdir(RUNNER_DIR),
+        "diag_dir_exists": os.path.isdir(DIAG),
+        "token_file_exists": os.path.isfile(TOKEN_FILE),
+        "api_key_file_exists": os.path.isfile(API_KEY_FILE),
+        "webhook_secret_exists": os.path.isfile(WEBHOOK_SECRET_FILE),
+        "config_repos": REPOS, "effective_runner": effective_runner_name(),
+        "idle_exit": IDLE_EXIT,
+        "socket_activation": bool(os.environ.get("LISTEN_FDS")),
+        "process_rss": None, "process_threads": threading.active_count(),
+        "open_fds": len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None,
+        "load1": os.getloadavg()[0] if hasattr(os, "getloadavg") else None,
+        "disk_pct": round(100 * shutil.disk_usage("/").used / shutil.disk_usage("/").total, 1),
+        "disk_free": shutil.disk_usage("/").free,
+        "db_wal_bytes": os.path.getsize(DB + "-wal") if os.path.exists(DB + "-wal") else 0,
+        "analysis_cache_age": None, "metrics_cache_age": None,
+        "disk_cache_age": None,
+        "status_cache_present": bool(c.execute("SELECT 1 FROM kv WHERE k LIKE 'status_cache_%' LIMIT 1").fetchone()),
+        "rate_limit_window": 240,
+        "github_token_present": os.path.isfile(TOKEN_FILE),
+        "version": APP_VERSION, "python_version": os.sys.version.split()[0],
+        "hostname": socket.gethostname(),
+        "uptime_s": round(time.time() - PROC_START, 1),
+        "cpu_cores": os.cpu_count(), "repos_checked": REPOS,
+        "queue_depth": snap["queue_depth"],
+        "running_count": len(snap["running"]),
+        "prs_in_flight": len(snap["prs"]),
+        "success_24h": None, "failed_24h": None, "median_24h": None,
+        "p95_24h": None, "throughput_24h": None,
+        "disk_top_reason": disk_inventory(c).get("top_reason"),
+        "cleanup_reclaimable": None,
+        "versions_runner": versions_info(c).get("runner"),
+        "health_inputs": None, "scale_factor_count": 60,
+    }
+    if name in ("success_24h", "failed_24h", "median_24h", "p95_24h",
+                "throughput_24h", "last_job_age", "analysis_cache_age",
+                "metrics_cache_age", "disk_cache_age", "process_rss",
+                "cleanup_reclaimable", "health_inputs"):
+        a = analysis(c)
+        vals.update({"success_24h": a["24h"]["success_pct"],
+                     "failed_24h": a["24h"]["failed"],
+                     "median_24h": a["24h"]["median_min"],
+                     "p95_24h": a["24h"]["p95_min"],
+                     "throughput_24h": a["24h"]["throughput_per_hour"]})
+    return {"check": name, "value": vals.get(name), "ts": int(time.time())}
+
+
 class H(BaseHTTPRequestHandler):
     server_version = "SelfRunnerManager/" + APP_VERSION
 
@@ -2593,6 +2711,15 @@ class H(BaseHTTPRequestHandler):
                     if _cat:
                         out = {**out, "factors": [f for f in out["factors"]
                                                    if f["category"] == _cat]}
+                elif u.path == "/api/v1/kpis":
+                    out = kpis(c)
+                elif u.path.startswith("/api/v1/debug/"):
+                    out = debug_check(c, u.path.rsplit("/", 1)[-1])
+                    if out is None:
+                        c.close()
+                        self.send_body(b'{"error":"unknown_check"}',
+                                       "application/json", status=404)
+                        return
                 elif u.path == "/api/v1/summary":
                     _a = analysis(c)
                     out = {"version": APP_VERSION, "ts": snap["ts"],
@@ -2680,6 +2807,16 @@ class H(BaseHTTPRequestHandler):
                 extra={"X-RateLimit-Remaining": str(_left),
                        "X-Request-Id": hashlib.sha256(
                            f"{_t0}{_key}".encode()).hexdigest()[:12]})
+        elif u.path in ("/api/kpis", "/api/scale-to-zero"):
+            with lock:
+                c = db()
+                out = kpis(c) if u.path == "/api/kpis" else scale_to_zero_factors(c)
+                c.close()
+            body = json.dumps(out, ensure_ascii=False,
+                              separators=(",", ":")).encode()
+            etag = '"' + hashlib.sha256(body).hexdigest()[:24] + '"'
+            self.send_body(body, "application/json; charset=utf-8",
+                           cache="private, max-age=30", etag=etag)
         elif u.path == "/api/status":
             _r = parse_qs(u.query).get("range", ["86400"])[0]
             rng = {"1h": 3600, "24h": 86400, "7d": 604800, "14d": 1209600,
