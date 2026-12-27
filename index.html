@@ -95,6 +95,31 @@ html[dir=ltr] .big,html[dir=ltr] .note{text-align:left}
 html[dir=ltr] .ltr{text-align:left}
 html[dir=ltr] .legend i{margin-left:0;margin-right:5px}
 @media(max-width:640px){.card h3{padding-inline-end:0;padding-top:42px}}
+
+.kpi-card{border-top:3px solid var(--acc);padding:14px}
+.kpi-card .kv{font-size:24px;font-weight:800;direction:ltr;text-align:start;font-variant-numeric:tabular-nums}
+.kpi-card h3{padding-inline-end:0;min-height:0;text-transform:capitalize}
+.kbar{height:6px;background:var(--track);border-radius:99px;margin-top:10px;overflow:hidden}
+.kbar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),var(--acc2));border-radius:99px}
+.scale-hero{display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+.score-ring{width:104px;height:104px;border-radius:50%;display:grid;place-items:center;flex:none;
+ background:conic-gradient(var(--grn) calc(var(--p)*1%),var(--track) 0)}
+.score-ring>div{width:82px;height:82px;border-radius:50%;background:var(--card);display:grid;place-items:center;text-align:center}
+.score-ring b{font-size:22px;display:block}.score-ring span{font-size:10px;color:var(--mut)}
+.cat-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.cat-tabs button{border:1px solid var(--line);background:var(--card);color:var(--mut);
+ border-radius:999px;padding:7px 14px;cursor:pointer;font-family:inherit;font-size:12.5px;min-height:36px}
+.cat-tabs button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+.factor-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
+.factor{background:var(--card2);border:1px solid var(--line);border-radius:13px;padding:12px 14px;min-width:0}
+.factor .fn{font-size:11.5px;color:var(--mut);display:flex;justify-content:space-between;gap:8px}
+.factor .fv{font-size:19px;font-weight:750;margin-top:5px;direction:ltr;text-align:start;
+ font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.factor .fv small{font-size:11px;color:var(--mut);font-weight:normal}
+.fpill{font-size:10px;border-radius:99px;padding:1px 8px;flex:none}
+.fpill.ok{background:var(--pill-ok);color:var(--grn)}
+.fpill.warn{background:var(--pill-run);color:var(--amb)}
+.fpill.info{background:var(--track);color:var(--mut)}
 </style>
 
 <style id="mobile-upgrade">
@@ -274,10 +299,17 @@ img,canvas,svg{max-width:100%}
   <div class="card"><h3>{{k073}}</h3><div id="diskRows">…</div></div>
 </div>
 
-<h2 id="sec-kpi">KPIs &amp; Scale-to-Zero <span class="mut" style="font-size:12px">(cached 30s)</span></h2>
+<h2 id="sec-kpi">KPIs &amp; Scale-to-Zero <span class="mut" style="font-size:12px">(cached 30s)</span>
+  <span class="tools"><input type="search" id="factorSearch" placeholder="Search 60 factors…"></span></h2>
 <div class="grid" id="kpiGrid"><div class="card">…</div></div>
-<div class="card" style="margin-bottom:14px"><h3>Scale-to-zero factors (60)</h3>
-<div id="scaleFactors" class="mut" style="font-size:12.5px;line-height:2">…</div></div>
+<div class="card" style="margin-bottom:14px">
+  <div class="scale-hero"><div class="score-ring" id="scoreRing" style="--p:0"><div>
+    <div><b id="scoreVal">–</b><span>factors OK</span></div></div></div>
+    <div><h3 style="padding:0;min-height:0;font-size:16px;color:var(--txt)">Scale-to-zero — 60 deep factors</h3>
+    <div class="mut" id="scaleSummary" style="font-size:13px;line-height:1.9">…</div></div></div>
+  <div class="cat-tabs" id="catTabs"></div>
+  <div class="factor-grid" id="scaleFactors">…</div>
+</div>
 <h2 id="sec-history">{{k074}} <span class="mut" id="filterCount" style="font-size:12px"></span>
   <span class="tools">
     <a class="btn" href="/api/export.csv">⬇ CSV</a>
@@ -906,11 +938,41 @@ document.querySelectorAll('.card').forEach(cardEl=>{
     const [k,sc]=await Promise.all([fetch('/api/kpis').then(r=>r.json()),
       fetch('/api/scale-to-zero').then(r=>r.json())]);
     data={t:Date.now(),k,sc};sessionStorage.setItem('kpiScale',JSON.stringify(data));}
-  $('kpiGrid').innerHTML=data.k.kpis.map(x=>
-    `<div class="card"><h3>${esc(x.kpi)}</h3><div class="big">${x.value==null?'–':esc(x.value)} <small>${esc(x.unit)}</small></div></div>`).join('');
-  const by={};data.sc.factors.forEach(f=>{(by[f.category]=by[f.category]||[]).push(f)});
-  $('scaleFactors').innerHTML=Object.entries(by).map(([cat,fs])=>
-    `<b>${esc(cat)}</b>: `+fs.map(f=>`${esc(f.factor)}=<b>${f.value==null?'–':esc(f.value)}</b>${esc(f.unit)}`).join(' · ')).join('<br>');
+  const pretty=t=>t.replaceAll('_',' ');
+  $('kpiGrid').innerHTML=data.k.kpis.map(x=>{
+    const pct=x.unit==='%'&&typeof x.value==='number'?Math.min(100,x.value):null;
+    return `<div class="card kpi-card"><h3>${esc(pretty(x.kpi))}</h3>
+      <div class="kv">${x.value==null?'–':esc(x.value)} <small class="mut">${esc(x.unit)}</small></div>
+      ${pct!=null?`<div class="kbar"><i style="width:${pct}%"></i></div>`:''}</div>`}).join('');
+  const fs=data.sc.factors, okN=fs.filter(f=>f.status==='ok').length;
+  $('scoreRing').style.setProperty('--p',Math.round(100*okN/fs.length));
+  $('scoreVal').textContent=okN+'/'+fs.length;
+  $('scaleSummary').textContent=
+    fs.filter(f=>f.status==='warn').length+' warning · '+
+    [...new Set(fs.map(f=>f.category))].length+' categories · measured live, cached 30s';
+  const cats=['all',...new Set(fs.map(f=>f.category))];
+  let curCat='all';
+  const drawFactors=()=>{
+    const q=($('factorSearch').value||'').toLowerCase();
+    const list=fs.filter(f=>(curCat==='all'||f.category===curCat)&&
+      (!q||f.factor.includes(q)||f.category.includes(q)));
+    $('scaleFactors').innerHTML=list.map(f=>{
+      const pct=f.unit==='%'&&typeof f.value==='number'?Math.min(100,f.value):null;
+      const val=typeof f.value==='boolean'?(f.value?'yes':'no'):f.value;
+      return `<div class="factor"><div class="fn"><span>#${f.n} · ${esc(f.category)}</span>
+        <span class="fpill ${esc(f.status)}">${esc(f.status)}</span></div>
+        <div class="fv">${val==null?'–':esc(val)} <small>${esc(f.unit)}</small></div>
+        <div class="mut" style="font-size:12px;margin-top:2px">${esc(pretty(f.factor))}</div>
+        ${pct!=null?`<div class="kbar"><i style="width:${pct}%"></i></div>`:''}</div>`}).join('')
+      ||'<div class="mut">No factor matches.</div>'};
+  $('catTabs').innerHTML=cats.map(c=>
+    `<button data-cat="${c}" class="${c==='all'?'on':''}">${c} (${c==='all'?fs.length:fs.filter(f=>f.category===c).length})</button>`).join('');
+  $('catTabs').querySelectorAll('button').forEach(b=>b.onclick=()=>{
+    curCat=b.dataset.cat;
+    $('catTabs').querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));
+    drawFactors()});
+  $('factorSearch').oninput=drawFactors;
+  drawFactors();
 }catch(e){$('kpiGrid').innerHTML='<div class="card">KPI unavailable</div>'}})();
 $('printBtn').onclick=()=>print();
 $('helpBtn').onclick=()=>{const h=$('helpBox');h.style.display=h.style.display==='block'?'none':'block'};
