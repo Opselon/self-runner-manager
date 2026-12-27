@@ -2508,11 +2508,15 @@ def debug_check(c, name):
         "prs_in_flight": len(snap["prs"]),
         "success_24h": None, "failed_24h": None, "median_24h": None,
         "p95_24h": None, "throughput_24h": None,
-        "disk_top_reason": disk_inventory(c).get("top_reason"),
+        "disk_top_reason": None,
         "cleanup_reclaimable": None,
-        "versions_runner": versions_info(c).get("runner"),
+        "versions_runner": None,
         "health_inputs": None, "scale_factor_count": 60,
     }
+    if name == "disk_top_reason":
+        vals[name] = disk_inventory(c).get("top_reason")
+    if name == "versions_runner":
+        vals[name] = versions_info(c).get("runner")
     if name in ("success_24h", "failed_24h", "median_24h", "p95_24h",
                 "throughput_24h", "last_job_age", "analysis_cache_age",
                 "metrics_cache_age", "disk_cache_age", "process_rss",
