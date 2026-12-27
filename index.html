@@ -692,7 +692,8 @@ function drawSankey(d){
   pos.forEach((col,ci)=>col.forEach((o,i)=>{x.fillStyle=ci===2?(o.n===tr('k032')?css('--grn'):css('--red')):PALETTE[i%PALETTE.length];
     x.beginPath();x.roundRect(o.x,o.y,64,o.h,4);x.fill();
     x.fillStyle=css('--txt');x.textAlign='center';x.font='10px Tahoma';
-    const lbl=o.n.length>13?o.n.slice(0,12)+'…':o.n;
+    const short=o.n.includes('/')?o.n.split('/').pop():o.n;
+    const lbl=short.length>13?short.slice(0,12)+'…':short;
     x.fillText(lbl,o.x+32,Math.max(11,o.y-3))}));
 }
 function treemap(id,items,unit){
@@ -710,9 +711,12 @@ function treemap(id,items,unit){
   layout(items,4,4,W-8,H-8);
   rects.forEach((r,i)=>{x.fillStyle=PALETTE[i%PALETTE.length]+'cc';
     x.beginPath();x.roundRect(r.x+1.5,r.y+1.5,Math.max(2,r.w-3),Math.max(2,r.h-3),6);x.fill();
-    if(r.w>64&&r.h>34){x.fillStyle='#fff';x.font='bold 12px Tahoma';x.textAlign='center';
-      x.fillText(r.label.length>18?r.label.slice(0,17)+'…':r.label,r.x+r.w/2,r.y+r.h/2-2);
-      x.font='11px Tahoma';x.fillText(r.v+' '+unit+' ('+Math.round(100*r.v/tot)+tr('k112'),r.x+r.w/2,r.y+r.h/2+15)}});
+    if(r.w>64&&r.h>34){x.save();x.beginPath();x.roundRect(r.x+1.5,r.y+1.5,Math.max(2,r.w-3),Math.max(2,r.h-3),6);x.clip();
+      x.fillStyle='#fff';x.font='bold 12px Tahoma';x.textAlign='center';
+      const fitT=(t,max)=>{while(t.length>4&&x.measureText(t).width>max)t=t.slice(0,-2)+'…';return t};
+      x.fillText(fitT(r.label,r.w-12),r.x+r.w/2,r.y+r.h/2-2);
+      x.font='11px Tahoma';x.fillText(fitT(r.v+' '+unit+' ('+Math.round(100*r.v/tot)+tr('k112'),r.w-12),r.x+r.w/2,r.y+r.h/2+15);
+      x.restore()}});
   c.onmousemove=e=>{const b=c.getBoundingClientRect(),px=e.clientX-b.left,py=e.clientY-b.top;
     const r=rects.find(r=>px>=r.x&&px<=r.x+r.w&&py>=r.y&&py<=r.y+r.h);
     if(r)showTip(e,`<b>${esc(r.label)}</b><br>${r.v} ${unit} (${Math.round(100*r.v/tot)}${tr('k112')}`);else hideTip()};
@@ -778,12 +782,15 @@ function drawCum(d){
   [10,50,100,500,1000].filter(m=>m<=acc).forEach(m=>{const p=pts.find(p=>p.v>=m);
     x.strokeStyle=css('--amb');x.setLineDash([4,4]);x.beginPath();
     x.moveTo(38,Y(m));x.lineTo(W-14,Y(m));x.stroke();x.setLineDash([]);
-    x.fillStyle=css('--amb');x.font='10px Tahoma';x.textAlign='left';
-    x.fillText('🏁 '+m+tr('k088'),X(p.t)+4,Y(m)-4);
+    x.font='10px Tahoma';x.textAlign='left';
+    const _mt='🏁 '+m+tr('k088'),_mw=x.measureText(_mt).width;
+    const _mx=Math.min(X(p.t)+4,W-16-_mw);
+    x.fillStyle=css('--card');x.fillRect(_mx-2,Y(m)-14,_mw+4,13);
+    x.fillStyle=css('--amb');x.fillText(_mt,_mx,Y(m)-4);
     x.beginPath();x.arc(X(p.t),Y(p.v),4,0,7);x.fill()});
   x.fillStyle=css('--txt');x.font='bold 13px Tahoma';x.textAlign='left';
   pts.forEach(p=>{x.beginPath();x.arc(X(p.t),Y(p.v),3.5,0,7);x.fillStyle=css('--acc');x.fill()});
-  x.fillStyle=css('--txt');x.fillText(acc.toFixed(1)+tr('k088'),X(t1)-70,Y(acc)-8);
+  x.fillStyle=css('--txt');x.textAlign='right';x.fillText(acc.toFixed(1)+tr('k088'),W-16,Math.max(14,Y(acc)-8));
 }
 function drawClock(d){
   const c=$('clock'),[x,W,H]=fit(c);x.clearRect(0,0,W,H);
@@ -820,8 +827,8 @@ function drawIso(d){
     x.moveTo(px,y);x.lineTo(px+dep,y-dep);x.lineTo(px+bw-8+dep,y-dep);x.lineTo(px+bw-8,y);x.closePath();x.fill();
     if(v.minutes){x.fillStyle=css('--txt');x.font='10px Tahoma';x.textAlign='center';
       x.fillText(v.minutes,px+(bw-8)/2,y-dep-4)}
-    x.fillStyle=css('--mut');x.font='9px Tahoma';x.textAlign='center';
-    x.fillText(v.day.slice(5),px+(bw-8)/2,H-12)});
+    if(i%2===0){x.fillStyle=css('--mut');x.font='9px Tahoma';x.textAlign='center';
+    x.fillText(v.day.slice(5),px+(bw-8)/2,H-12)}});
 }
 function drawTvY(d){
   const c=$('tvy'),[x,W,H]=fit(c);x.clearRect(0,0,W,H);
