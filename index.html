@@ -27,7 +27,7 @@ select,input[type=search]{background:var(--card);border:1px solid var(--line);co
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:14px;margin-bottom:14px}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:14px}
 .card{background:linear-gradient(180deg,var(--card),var(--card2));border:1px solid var(--line);border-radius:16px;padding:16px;min-width:0;position:relative}
-.card h3{font-size:13px;color:var(--mut);font-weight:normal;margin-bottom:8px;padding-left:96px;line-height:1.7}
+.card h3{font-size:13px;color:var(--mut);font-weight:normal;margin-bottom:8px;padding-inline-end:122px;min-height:30px;line-height:1.55;overflow-wrap:anywhere}
 .big{font-size:27px;font-weight:bold;direction:ltr;text-align:right}
 .big small{font-size:13px;color:var(--mut);font-weight:normal}
 .bar{height:8px;background:var(--track);border-radius:99px;margin-top:11px;overflow:hidden}
@@ -67,7 +67,8 @@ tr:last-child td{border-bottom:none}
 footer{color:var(--mut);font-size:12px;text-align:center;margin-top:24px;line-height:2}
 
 .w4tools{display:flex;gap:6px;flex-wrap:wrap}
-.card .fsbtn{position:absolute;top:10px;left:10px;background:var(--card2);border:1px solid var(--line);color:var(--mut);border-radius:8px;padding:2px 8px;font-size:11px;cursor:pointer;font-family:inherit;opacity:.55}
+.chart-tools{position:absolute;top:10px;inset-inline-end:10px;display:flex;gap:6px;z-index:2}
+.card .fsbtn{background:var(--card2);border:1px solid var(--line);color:var(--mut);border-radius:8px;padding:2px 8px;font-size:11px;cursor:pointer;font-family:inherit;opacity:.55}
 .card:hover .fsbtn{opacity:1}
 .card:fullscreen{background:var(--bg);overflow:auto;padding:28px}
 .kbd{background:var(--track);border-radius:5px;padding:0 6px;font-size:11px;direction:ltr;display:inline-block}
@@ -90,12 +91,10 @@ td a,.insight a,#topLong a{color:var(--acc);text-decoration:none} td a:hover,#to
 .corebar .bar{flex:1;margin:0;height:6px}
 .live{overflow-wrap:anywhere;max-width:100%} .live a{overflow-wrap:anywhere} .live .ltr{unicode-bidi:isolate} body{overflow-x:hidden}
 html[dir=ltr] th{text-align:left}
-html[dir=ltr] .card h3{padding-left:0;padding-right:96px}
 html[dir=ltr] .big,html[dir=ltr] .note{text-align:left}
 html[dir=ltr] .ltr{text-align:left}
 html[dir=ltr] .legend i{margin-left:0;margin-right:5px}
-html[dir=ltr] .card .fsbtn{left:auto;right:10px}
-@media(max-width:640px){html[dir=ltr] .card h3{padding-right:0}}
+@media(max-width:640px){.card h3{padding-inline-end:0;padding-top:42px}}
 </style>
 
 <style id="mobile-upgrade">
@@ -123,7 +122,7 @@ img,canvas,svg{max-width:100%}
  .card{padding:14px;border-radius:14px;min-width:0;overflow:hidden}
  .big,.note,.sub,.insight{overflow-wrap:anywhere}
  .gauge svg{max-width:100%;height:auto}
- .card h3{padding-left:0;padding-top:2px}
+ .card h3{padding-inline-end:0;padding-top:42px}
  .big{font-size:21px}
  h2{font-size:15px;margin:20px 0 10px;flex-direction:column;align-items:stretch;gap:8px;scroll-margin-top:14px}
  h2 .tools{flex-wrap:nowrap;overflow-x:auto;padding-bottom:4px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
@@ -881,10 +880,11 @@ document.querySelectorAll('.card').forEach(cardEl=>{
   const b=document.createElement('button');b.className='fsbtn';b.textContent='⛶';
   b.title=tr('k170');b.onclick=()=>cardEl.requestFullscreen&&cardEl.requestFullscreen();
   const p=document.createElement('button');p.className='fsbtn';p.textContent='⬇PNG';
-  p.style.left='52px';p.title=tr('k171');
+  p.title=tr('k171');
   p.onclick=()=>{const a=document.createElement('a');a.download=cv.id+'.png';
     a.href=cv.toDataURL('image/png');a.click()};
-  cardEl.append(b,p)});
+  const tools=document.createElement('div');tools.className='chart-tools';
+  tools.append(p,b);cardEl.append(tools)});
 $('printBtn').onclick=()=>print();
 $('helpBtn').onclick=()=>{const h=$('helpBox');h.style.display=h.style.display==='block'?'none':'block'};
 addEventListener('keydown',e=>{
