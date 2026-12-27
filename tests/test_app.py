@@ -438,3 +438,31 @@ class TestBugfixes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDeriveState(unittest.TestCase):
+    FLEET = [
+        {"name": "geneva-runner-leadgen", "status": "online", "busy": False},
+        {"name": "geneva-runner-leadgen-light", "status": "online", "busy": True},
+        {"name": "geneva-runner-nse", "status": "online", "busy": True},
+        {"name": "germany-runner", "status": "offline", "busy": False},
+    ]
+
+    def test_busy_when_sibling_registration_busy(self):
+        me = self.FLEET[0]
+        self.assertEqual(
+            app.derive_state(me, self.FLEET, None, "geneva-runner-leadgen"),
+            "busy")
+
+    def test_idle_when_all_siblings_idle(self):
+        fleet = [dict(r, busy=False) for r in self.FLEET]
+        self.assertEqual(
+            app.derive_state(fleet[0], fleet, None, "geneva-runner-leadgen"),
+            "idle")
+
+    def test_unrelated_busy_runner_ignored(self):
+        fleet = [dict(r, busy=False) for r in self.FLEET] + [
+            {"name": "other-host-1", "status": "online", "busy": True}]
+        self.assertEqual(
+            app.derive_state(fleet[0], fleet, None, "geneva-runner-leadgen"),
+            "idle")
