@@ -898,7 +898,7 @@ addEventListener('keydown',e=>{
 function render(d){
   lastData=d;const m=d.metrics,t=d.totals,a=d.analytics;
   runningSince=d.running?d.running.start:null;
-  $('dot').className='dot'+(d.running?' busy':'');
+  $('dot').className='dot'+((d.running||(d.live&&d.live.state==='busy'))?' busy':'');
   const lastTxt=a.last_job?`${tr('k172')}${new Date(a.last_job.start*1000).toLocaleString(LOCALE,{timeZone:'Asia/Tehran',hour12:false})}`:'';
   $('runnerName').textContent=m.runner_name||'';
   $('sub').innerHTML=`${esc(m.hostname)}${m.runner_version?tr('k173')+esc(m.runner_version):''}${tr('k174')}${fmtUp(m.uptime_s)} · CPU ${tr('k241')}${faNum(m.cpu_window_s)}${tr('k242')}<br>`+

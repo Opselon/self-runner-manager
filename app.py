@@ -1839,6 +1839,28 @@ def backfill_steps(c, limit=3):
     return done
 
 
+def sibling_runner_names(effective, fleet):
+    """Registrations of THIS host under other repos share the name stem
+    (geneva-runner-leadgen / -leadgen-light / -nse). The host is busy if
+    any sibling registration is busy, even when the primary is idle."""
+    stem = (effective or "").rsplit("-", 1)[0] + "-"
+    return {r.get("name") for r in fleet
+            if r.get("name") and (r.get("name") == effective
+                                  or (len(stem) > 1 and r["name"].startswith(stem)))}
+
+
+def derive_state(me, fleet, running, effective):
+    if running:
+        return "busy"
+    sibs = sibling_runner_names(effective, fleet)
+    if any(r.get("name") in sibs and r.get("status") == "online"
+           and r.get("busy") for r in fleet):
+        return "busy"
+    if me is not None:
+        return "offline" if me.get("status") != "online" else "idle"
+    return None
+
+
 def github_live(running, extra_repos=None):
     now = time.time()
     if _gh_cache["v"] and now - _gh_cache["t"] < 12:
@@ -1921,7 +1943,8 @@ def github_live(running, extra_repos=None):
         except Exception:
             return
         for job in data.get("jobs", []):
-            if want_steps and job.get("runner_name") == effective_runner_name() \
+            if want_steps and job.get("runner_name") in sibling_runner_names(
+                    effective_runner_name(), list(fleet.values())) \
                     and job.get("status") == "in_progress":
                 steps = job.get("steps") or []
                 done = [s for s in steps if s.get("status") == "completed"]
@@ -1971,8 +1994,8 @@ def github_live(running, extra_repos=None):
                                f"/actions/runs/{running.get('run_id')}"}
     out["current"] = current
     if me:
-        out["state"] = "offline" if me.get("status") != "online" else \
-                       ("busy" if me.get("busy") or running else "idle")
+        out["state"] = derive_state(me, list(fleet.values()), running,
+                                    effective_runner_name()) or "idle"
         out["source"] = "github"
     elif errors and len(errors) >= len(jobs_spec):
         out["error"] = errors[0]
