@@ -8,3 +8,4 @@ config.env
 .env
 *.bak*
 dist/
+hosts.json

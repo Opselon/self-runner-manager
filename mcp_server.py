@@ -101,6 +101,13 @@ TOOLS = [
          "category": {"type": "string",
                       "enum": ["idle", "wake", "cpu", "memory",
                                "disk", "state"]}}}},
+    {"name": "runner_hosts",
+     "description": "Multi-host view: every server (local + registry "
+                    "remotes) in identical form — CPU/RAM/swap/disk/"
+                    "load/uptime/traffic, registrations online/busy/"
+                    "idle, current job per registration (repo/PR/"
+                    "workflow/elapsed/ETA), queue eligible per host.",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "runner_health",
      "description": "Health view: same payload as runner_status, for "
                     "liveness checks before queueing work.",
@@ -120,6 +127,8 @@ RESOURCES = [
     {"uri": "runner://analysis", "name": "Runner analysis",
      "mimeType": "application/json"},
     {"uri": "runner://disk", "name": "Disk inventory",
+     "mimeType": "application/json"},
+    {"uri": "runner://hosts", "name": "Multi-host resources + jobs",
      "mimeType": "application/json"},
 ]
 PROMPTS = [
@@ -157,7 +166,8 @@ ROUTES = {"runner_status": "/api/v1/status",
           "runner_summary": "/api/v1/summary",
           "runner_jobs": "/api/v1/jobs",
           "runner_workflows": "/api/v1/workflows",
-          "runner_scale_to_zero": "/api/v1/scale-to-zero"}
+          "runner_scale_to_zero": "/api/v1/scale-to-zero",
+          "runner_hosts": "/api/v1/hosts"}
 
 
 def fetch(path):
@@ -233,7 +243,8 @@ def handle(req):
         tool = {"runner://status": "runner_status",
                 "runner://queue": "runner_queue",
                 "runner://analysis": "runner_analysis",
-                "runner://disk": "runner_disk"}.get(uri)
+                "runner://disk": "runner_disk",
+                "runner://hosts": "runner_hosts"}.get(uri)
         if not tool:
             return {"jsonrpc": "2.0", "id": rid, "error": {
                 "code": -32602, "message": f"unknown resource {uri}"}}

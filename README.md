@@ -134,10 +134,84 @@ Header `X-API-Key: <key>` (or `Authorization: Bearer <key>`); key in
 | `GET /api/v1/prs` | PRs in flight with queued/running counts and ETA to green |
 | `GET /api/v1/events?limit=20` | recent webhook events |
 | `GET /api/v1/health` | liveness + status payload |
+| `GET /api/v1/hosts` | every server identical form: resources, registrations + current job (repo/PR/elapsed/ETA), queue eligible per host |
+| `GET /api/v1/host-metrics` | this host's compact resources (agent endpoint the hub polls) |
 
 ETAs use each workflow's median duration from local history and are
 labelled with their basis. Work should be **queued, not waited on**:
 read `/api/v1/queue`, see position and ETA, and let the runner drain it.
+
+### Multi-host resource dashboard (v22.1)
+
+Every server gets an identical card on the dashboard — status, CPU
+(+ per-core), RAM, swap, disk(s), load, uptime, traffic — with its
+runner registrations underneath: who is working on what (repo, PR,
+workflow/job, step progress, elapsed, ETA) or idle, plus the queue
+that can land on that host. Scales to 5–6 servers **config-only**:
+adding a host is one registry entry + this app running there as an
+agent; no code change, no hub restart (the registry is re-read on
+every poll).
+
+- **Agent** (every host, including the hub itself):
+  `GET /api/v1/host-metrics` (existing `X-API-Key` auth) returns
+  `{host, label, ts, resources}` where `resources` is the compact,
+  identical shape for local and remote: `cpu_pct/cores/per_core`,
+  `load`, `ram_*`, `swap_*`, `disk_*` + `disks[]` (root plus any
+  `disk_paths`), `uptime_s`, `rx/tx` rates + totals, `hostname`, `ts`.
+- **Hub aggregation**: `GET /api/v1/hosts` (MCP `runner_hosts`,
+  resource `runner://hosts`) returns per-host
+  `{name, label, local, online, agent_online, stale, age_s, error,
+  resources, registrations[{name, repo, state, current_job}],
+  registrations_online/busy/idle, state, current_jobs,
+  queue_eligible}` plus top-level `queue` (each item with
+  `eligible_hosts`) and `summary`. The dashboard payload
+  (`/api/status`) embeds the same object as `hosts`;
+  `/api/v1/status` carries a compact `hosts` summary. Fleet hosts
+  missing from the registry still appear (resources `null`,
+  `error: "no_agent"`) so nobody is invisible. `metrics_url` and
+  `key_file` never leave the hub.
+- **Polling**: remotes are polled in parallel, 15s cache
+  (`RUNNER_HOST_CACHE_S`), 3s timeout (`RUNNER_HOST_TIMEOUT_S`),
+  stale-on-error with `age_s`. The dashboard path never blocks on a
+  remote: it serves the cache and refreshes in the background
+  (stale-while-revalidate); only `/api/v1/hosts` waits for a fresh
+  poll, and it polls before taking the app lock.
+- **Registry**: `RUNNER_HOSTS_FILE` points to a JSON file **outside
+  git** (see [`hosts.example.json`](hosts.example.json)):
+
+  ```json
+  {"hosts": [
+    {"name": "geneva", "label": "Geneva",
+     "disk_paths": [{"label": "root", "path": "/"}]},
+    {"name": "hetzner", "label": "Hetzner",
+     "metrics_url": "http://178.104.56.128:18080/api/v1/host-metrics",
+     "key_file": "/etc/runner-status/hetzner-api-key",
+     "disk_paths": [{"label": "root", "path": "/"}]}]}
+  ```
+
+  The local host is auto-included when absent. `name` must match the
+  fleet host derivation (`host-<name>` label, else the prefix before
+  `-runner` in the registration name, e.g. `hetzner-runner-nse`);
+  `aliases` lists extra fleet names for the same box. `disk_paths`
+  are sent to the agent (auth'd) so extra mounts show per host.
+  `key_file` holds that host's API key (mode 600, one key per host,
+  independently revocable); omitted = the hub's own API key file.
+
+**Deploy per host.** Hub (Geneva): set `RUNNER_HOSTS_FILE`,
+`RUNNER_HOST_NAME=geneva`, `RUNNER_HOST_LABEL=Geneva` in
+`/etc/runner-status/config.env`, write `hosts.json` + per-host key
+files (600) under `/etc/runner-status/`. Agent (Hetzner): run this
+app (systemd socket or `RUNNER_PORT=18080`) with
+`RUNNER_HOST_NAME=hetzner`, `RUNNER_HOST_LABEL=Hetzner`, its own
+`RUNNER_API_KEY_FILE` (600; the same key value the hub keeps in
+`hetzner-api-key`), and **firewall the agent port to the hub only** —
+e.g. `ufw allow from 200.234.101.211 to any port 18080 proto tcp`
+(Geneva runner) and no public rule; the agent port must never be
+world-open even though it is key-auth'd. Prefer `https://` (TLS
+reverse proxy) or a private tunnel for `metrics_url`: plain `http://`
+sends the per-host key in clear on the hub→agent path, so treat that
+key as revocable and rotate it if the path is ever in doubt. Repeat
+per new server: agent + key + firewall-to-hub + one registry entry.
 
 ### MCP server
 
