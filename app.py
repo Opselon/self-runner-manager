@@ -3786,6 +3786,9 @@ class H(BaseHTTPRequestHandler):
                     out = fleet_payload(c, snap=snap,
                                         host=(_q.get("host") or [""])[0]
                                         or None)
+                    if (_q.get("aggregate") or [""])[0] == "1":
+                        out = {"ts": out["ts"],
+                               "aggregate": out["aggregate"]}
                 elif u.path == "/api/v1/queue":
                     out = snap
                     if _repo:
