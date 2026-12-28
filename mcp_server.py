@@ -221,7 +221,7 @@ def call_tool(name, args):
         return fetch("/api/v1/fleet?host=" +
                      urllib.request.quote(str(args["host"]), safe=""))
     if name == "runner_capacity":
-        data = fetch("/api/v1/fleet")
+        data = fetch("/api/v1/fleet?aggregate=1")
         agg = data.get("aggregate") or {}
         return {"ts": data.get("ts"),
                 **{k: agg.get(k) for k in (
