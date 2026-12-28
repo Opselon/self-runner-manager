@@ -195,6 +195,62 @@ img,canvas,svg{max-width:100%}
 }
 @media(max-width:340px){.grid,.gauges{grid-template-columns:1fr}}
 </style>
+<style id="ux-upgrade">
+:root{--mut:#a7b8cf;--line:#26354d;--card:#141e2e;--card2:#101827;--shadow:0 10px 30px #00000038;--radius:20px}
+html.light{--mut:#47607e;--line:#c9d6e6;--shadow:0 10px 28px #31517a1f}
+body{max-width:1240px;padding:26px 22px 40px;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;line-height:1.55;
+ background:radial-gradient(900px 420px at 85% -8%,#1d4ed833,transparent),radial-gradient(700px 380px at 0% 0%,#0ea5e922,transparent),var(--bg)}
+html.light body{background:radial-gradient(900px 420px at 85% -8%,#38bdf833,transparent),radial-gradient(700px 380px at 0% 0%,#818cf82b,transparent),var(--bg)}
+header{position:sticky;top:12px;z-index:40;background:color-mix(in srgb,var(--card) 88%,transparent);backdrop-filter:blur(16px);
+ border:1px solid var(--line);border-radius:22px;padding:16px 18px;box-shadow:var(--shadow);margin-bottom:16px}
+h1{font-size:24px;letter-spacing:-.02em}
+.sub{font-size:13px;line-height:1.7}
+.badge,.btn{border-radius:999px;padding:8px 14px;box-shadow:0 2px 10px #00000014;transition:transform .15s,border-color .15s}
+.btn:hover{transform:translateY(-1px)}
+:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.card,.live{border-radius:var(--radius);box-shadow:var(--shadow);padding:18px}
+.card h3{font-size:13.5px;font-weight:650;color:var(--txt);letter-spacing:.01em}
+h2{font-size:18px;letter-spacing:-.01em;margin:26px 2px 12px;padding-inline-start:12px;border-inline-start:4px solid var(--acc);border-radius:2px}
+.hosts{grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:16px}
+.host-card{border-top:5px solid var(--acc);padding:20px}
+.host-card:nth-child(2){border-top-color:var(--amb)}
+.host-card:nth-child(3){border-top-color:var(--grn)}
+.host-card:nth-child(4){border-top-color:#f472b6}
+.hhead{font-size:19px;line-height:1.45}
+.hhead b{letter-spacing:-.01em}
+.hrow{margin:11px 0;font-size:13px}
+.hrow .hl{flex-basis:86px;font-weight:600;color:var(--txt)}
+.hrow .hv{font-weight:650}
+.hrow .bar,.bar{height:10px}
+.hcores{height:30px;margin-inline-start:96px}
+.hnote{font-size:12.5px;line-height:1.85}
+.hreg{margin-top:12px;padding-top:12px;font-size:13.5px}
+.hjob{border-radius:14px;padding:11px 13px;line-height:1.85;background:color-mix(in srgb,var(--card2) 82%,var(--acc) 6%)}
+.live{line-height:1.85;font-size:14px}
+.live .state{font-size:22px}
+.live details.steps{margin:8px 0;border:1px solid var(--line);border-radius:14px;padding:8px 13px;background:var(--card2)}
+.live details.steps summary{cursor:pointer;color:var(--mut);font-weight:600;min-height:32px;display:flex;align-items:center}
+.live details.steps .q{line-height:1.9;padding:4px 0 8px}
+.gauges,.grid,.grid2{gap:16px}
+.big{font-size:29px;letter-spacing:-.02em}
+table{font-size:13.5px}
+tbody tr{transition:background .12s}
+tbody tr:hover{background:color-mix(in srgb,var(--acc) 7%,transparent)}
+.pill{font-weight:650;padding:3px 11px}
+canvas{border-radius:12px}
+@media(max-width:820px){
+ body{padding:12px 10px calc(92px + env(safe-area-inset-bottom))}
+ header{top:8px;padding:14px;border-radius:18px}
+ h1{font-size:20px}
+ .hosts{grid-template-columns:minmax(0,1fr)}
+ .host-card{padding:16px}
+ .hhead{font-size:17px}
+ .hcores{margin-inline-start:82px}
+ .card,.live{padding:15px;border-radius:17px}
+ h2{font-size:16px;margin-top:22px}
+}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+</style>
 </head>
 <body>
 <header id="top">
@@ -214,7 +270,6 @@ img,canvas,svg{max-width:100%}
   </div>
 </header>
 
-<div class="live" id="live">{{k011}}</div>
 <h2 id="sec-hosts">{{k321}}</h2>
 <div class="hosts" id="hosts">…</div>
 <div class="grid2">
@@ -223,6 +278,7 @@ img,canvas,svg{max-width:100%}
   <div class="note" style="direction:inherit;text-align:start" id="corrNote"></div></div>
   <div class="card"><h3>{{k339}}</h3><div id="horizon" class="mut" style="font-size:13px;line-height:2">…</div></div>
 </div>
+<div class="live" id="live">{{k011}}</div>
 <div id="alerts"></div>
 <div class="gauges" id="gauges"></div>
 <div class="grid" id="cards"></div>
@@ -747,8 +803,8 @@ function renderLive(d){
     const eta=d.analytics.insights.eta;
     if(eta)h+=`<div>${eta.over_expected?tr('k216')+faNum(eta.expected_min)+tr('k217'):tr('k211')+faNum(eta.remaining_min)+tr('k212')+faNum(eta.based_on)+tr('k213')+tr('k214')+faNum(eta.p95_min)+tr('k215')}</div>`;
     if(cur&&cur.steps)h+=`<div>${tr('k218')}${faNum(cur.steps.done)}${tr('k219')}${faNum(cur.steps.total)}${cur.steps.current?' · '+tr('k243')+'<b>'+esc(cur.steps.current)+'</b>':''}</div>`;
-    if(cur&&cur.steps_list)h+=`<div class="q" style="line-height:1.9">`+cur.steps_list.map(st=>
-      `${st.status==='completed'?(st.conclusion==='success'?'✅':st.conclusion==='skipped'?'⏭':'❌'):st.status==='in_progress'?'▶️':'○'} ${esc(st.name)}${st.duration_s!=null?' <span class="ltr mut">'+Math.floor(st.duration_s/60)+':'+String(st.duration_s%60).padStart(2,'0')+'</span>':''}`).join('<br>')+'</div>';
+    if(cur&&cur.steps_list)h+=`<details class="steps"><summary>${tr('k344')} · ${faNum(cur.steps_list.length)}</summary><div class="q">`+cur.steps_list.map(st=>
+      `${st.status==='completed'?(st.conclusion==='success'?'✅':st.conclusion==='skipped'?'⏭':'❌'):st.status==='in_progress'?'▶️':'○'} ${esc(st.name)}${st.duration_s!=null?' <span class="ltr mut">'+Math.floor(st.duration_s/60)+':'+String(st.duration_s%60).padStart(2,'0')+'</span>':''}`).join('<br>')+'</div></details>';
     if(r.stale)h+=`<div class="mut">${tr('k248')}${faNum(r.log_age_s)}${tr('k209')}</div>`;
   }else if(cur){
     h+=`<div>${esc(cur.workflow)} · ${cur.pr_number?prLink(cur.repository||'',cur.pr_number,cur.title):esc(cur.title||'')} · <a class="ltr" target="_blank" rel="noopener" href="${esc(cur.html_url)}">run #${esc(cur.run_number)}</a></div>`;
