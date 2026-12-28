@@ -1,0 +1,26 @@
+{
+    "hosts": [
+        {
+            "disk_paths": [
+                {
+                    "label": "root",
+                    "path": "/"
+                }
+            ],
+            "label": "Geneva",
+            "name": "geneva"
+        },
+        {
+            "disk_paths": [
+                {
+                    "label": "root",
+                    "path": "/"
+                }
+            ],
+            "key_file": "/etc/runner-status/hetzner-api-key",
+            "label": "Hetzner",
+            "metrics_url": "http://178.104.56.128:18080/api/v1/host-metrics",
+            "name": "hetzner"
+        }
+    ]
+}

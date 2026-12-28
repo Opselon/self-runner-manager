@@ -347,5 +347,21 @@ window.I18N=window.I18N||{};window.I18N.en={
  "k317": "eligible hosts: ",
  "k318": "running on fleet: ",
  "k319": "no eligible online host for queued jobs",
- "k320": "for fleet"
+ "k320": "for fleet",
+ "k321": "Servers",
+ "k322": " · stale ",
+ "k323": "agent unreachable",
+ "k324": "no agent — resources unavailable",
+ "k325": "Swap",
+ "k326": "load",
+ "k327": "uptime",
+ "k328": "no runner registrations on this host",
+ "k329": "queue that can run here",
+ "k330": "elapsed",
+ "k331": "ETA finish ~",
+ "k332": "offline",
+ "k333": "idle",
+ "k334": "busy",
+ "k335": "online",
+ "k336": "progress"
 };

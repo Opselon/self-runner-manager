@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "22.0.0"
+APP_VERSION = "22.1.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -67,6 +67,14 @@ API_KEY_FILE = os.environ.get(
     "RUNNER_API_KEY_FILE", "/etc/runner-status/api-key")
 API_ALLOW_OPEN = os.environ.get("RUNNER_API_ALLOW_OPEN", "") == "1"
 RUNNER_HOME = os.environ.get("RUNNER_HOME", "/home/github-runner")
+# Multi-host registry (JSON file, NOT in git): hub polls each remote
+# host's /api/v1/host-metrics. Adding a host = one entry here + the
+# agent running there; no code change. See README "Multi-host".
+HOSTS_FILE = os.environ.get("RUNNER_HOSTS_FILE", "")
+HOST_NAME = os.environ.get("RUNNER_HOST_NAME", "")  # e.g. geneva
+HOST_LABEL = os.environ.get("RUNNER_HOST_LABEL", "")  # e.g. Geneva
+HOST_CACHE_S = float(os.environ.get("RUNNER_HOST_CACHE_S", "15"))
+HOST_TIMEOUT_S = float(os.environ.get("RUNNER_HOST_TIMEOUT_S", "3"))
 
 last_req = time.time()
 PROC_START = time.time()
@@ -1812,6 +1820,473 @@ def reconcile_queue(c, live):
 
 
 # --- Wave 16: precise disk inventory, versions, cleanup plan ----------
+# ------------------------------------------------------------- multi-host
+# One registry entry per physical server; the local host is always
+# included (auto-added when absent). Remote hosts run this same app as
+# an agent exposing GET /api/v1/host-metrics (API-key auth); the hub
+# polls them in parallel with a short cache and stale-on-error, so a
+# dead host never blocks the dashboard. Registry shape (JSON file
+# pointed to by RUNNER_HOSTS_FILE, kept out of git):
+#   {"hosts": [{"name": "geneva", "label": "Geneva"},
+#              {"name": "hetzner", "label": "Hetzner",
+#               "metrics_url": "http://178.104.56.128:18080/api/v1/host-metrics",
+#               "key_file": "/etc/runner-status/hetzner-api-key",
+#               "disk_paths": [{"label": "root", "path": "/"}]}]}
+# `name` must match the fleet host derivation (host-<name> label, else
+# the prefix before "-runner" in the registration name); `aliases`
+# covers any extra fleet name for the same box.
+_host_cache = {}          # name -> {t, resources, error}
+_agent_metrics_cache = {}  # agent-side metrics() memo (10s)
+_host_refreshing = set()
+_host_lock = threading.Lock()
+
+
+def _local_host_name():
+    if HOST_NAME:
+        return HOST_NAME.strip().lower()
+    eff = effective_runner_name()
+    if eff:
+        return host_of(eff)
+    return (os.uname().nodename or "local").lower()
+
+
+def _norm_disk_paths(raw):
+    out, seen = [], set()
+    for d in raw or []:
+        if isinstance(d, str):
+            d = {"label": d, "path": d}
+        if not isinstance(d, dict):
+            continue
+        path = str(d.get("path") or "").strip()
+        if not path.startswith("/") or path in seen:
+            continue
+        seen.add(path)
+        out.append({"label": str(d.get("label") or path)[:40],
+                    "path": path})
+        if len(out) >= 8:
+            break
+    return out
+
+
+def parse_hosts_registry(raw, local_name=None):
+    """Normalize registry JSON (list, or {"hosts": [...]}) into host
+    dicts. Invalid/duplicate entries are dropped, never fatal; the
+    local host is guaranteed present and first."""
+    local_name = (local_name or _local_host_name()).lower()
+    entries = raw.get("hosts") if isinstance(raw, dict) else raw
+    hosts, seen = [], set()
+    for e in entries or []:
+        if not isinstance(e, dict):
+            continue
+        name = str(e.get("name") or "").strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", name) or name in seen:
+            continue
+        url = str(e.get("metrics_url") or "").strip() or None
+        if url and not url.startswith(("http://", "https://")):
+            continue
+        seen.add(name)
+        is_local = bool(e.get("local")) or name == local_name
+        hosts.append({
+            "name": name,
+            "label": str(e.get("label") or name)[:60],
+            "metrics_url": None if is_local else url,
+            "key_file": str(e.get("key_file") or "") or None,
+            "disk_paths": _norm_disk_paths(e.get("disk_paths")),
+            "aliases": [str(a).strip().lower() for a in
+                        (e.get("aliases") or []) if str(a).strip()],
+            "local": is_local})
+        if len(hosts) >= 16:
+            break
+    if not any(h["local"] for h in hosts):
+        hosts.insert(0, {"name": local_name,
+                         "label": HOST_LABEL or local_name,
+                         "metrics_url": None, "key_file": None,
+                         "disk_paths": [], "aliases": [], "local": True})
+    hosts.sort(key=lambda h: not h["local"])  # local first, rest as listed
+    return hosts
+
+
+def load_hosts():
+    """(hosts, registry_error). Read on every call: adding a host is a
+    config edit, effective on the next poll, no restart/code change."""
+    if not HOSTS_FILE:
+        return parse_hosts_registry(None), None
+    try:
+        return parse_hosts_registry(json.loads(read(HOSTS_FILE))), None
+    except Exception as e:
+        return parse_hosts_registry(None), type(e).__name__
+
+
+def _disk_usage(path):
+    try:
+        st = os.statvfs(path)
+    except Exception:
+        return None
+    total = st.f_blocks * st.f_frsize
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    avail = st.f_bavail * st.f_frsize
+    return {"total": total, "used": used, "avail": avail,
+            "pct": round(100.0 * used / (used + avail), 1)
+                   if (used + avail) else 0.0}
+
+
+def parse_disk_paths_param(s):
+    """Hub->agent disk_paths: "label|/path,label2|/path2" (auth'd)."""
+    out = []
+    for part in (s or "").split(","):
+        label, sep, path = part.partition("|")
+        if sep:
+            out.append({"label": label, "path": path})
+    return _norm_disk_paths(out)
+
+
+def host_metrics(c, disk_paths=None, m=None):
+    """Compact resource shape, identical for local and remote hosts.
+    This is what an agent serves at /api/v1/host-metrics and what the
+    hub embeds per host in /api/v1/hosts + the dashboard payload."""
+    if m is None:
+        # Agent path: memoize metrics() 10s so a hub poll never pays
+        # a cold sample twice; hub cache (15s) bounds staleness.
+        hit = _agent_metrics_cache.get("m")
+        if hit and time.time() - _agent_metrics_cache["t"] < 10:
+            m = hit
+        else:
+            m = metrics(c)
+            _agent_metrics_cache.update(t=time.time(), m=m)
+    if disk_paths is None:
+        cfg, _err = load_hosts()
+        disk_paths = next((h["disk_paths"] for h in cfg if h["local"]), [])
+    disks = [{"label": "/", "path": "/", "total": m["disk_total"],
+              "used": m["disk_used"], "avail": m["disk_avail"],
+              "pct": m["disk_pct"]}]
+    for d in _norm_disk_paths(disk_paths):
+        if d["path"] == "/":
+            disks[0]["label"] = d["label"]
+            continue
+        u = _disk_usage(d["path"])
+        if u:
+            disks.append({"label": d["label"], "path": d["path"], **u})
+    ram_pct = round(100.0 * m["ram_used"] / m["ram_total"], 1) \
+        if m.get("ram_total") else None
+    swap_pct = round(100.0 * m["swap_used"] / m["swap_total"], 1) \
+        if m.get("swap_total") else None
+    resources = {
+        "hostname": m.get("hostname"), "ts": m.get("ts"),
+        "app_version": m.get("app_version") or APP_VERSION,
+        "runner_name": m.get("runner_name"),
+        "uptime_s": m.get("uptime_s"),
+        "cpu_pct": m.get("cpu_pct"), "cpu_cores": m.get("cpu_cores"),
+        "cpu_per_core": m.get("cpu_per_core") or [],
+        "cpu_steal_pct": m.get("cpu_steal_pct"),
+        "cpu_iowait_pct": m.get("cpu_iowait_pct"),
+        "load": m.get("load"),
+        "ram_total": m.get("ram_total"), "ram_used": m.get("ram_used"),
+        "ram_available": m.get("ram_available"), "ram_pct": ram_pct,
+        "swap_total": m.get("swap_total"), "swap_used": m.get("swap_used"),
+        "swap_pct": swap_pct,
+        "disk_total": m.get("disk_total"), "disk_used": m.get("disk_used"),
+        "disk_avail": m.get("disk_avail"), "disk_pct": m.get("disk_pct"),
+        "disks": disks,
+        "rx_rate": m.get("rx_rate"), "tx_rate": m.get("tx_rate"),
+        "rx_total": m.get("rx_total"), "tx_total": m.get("tx_total")}
+    return {"host": _local_host_name(),
+            "label": HOST_LABEL or _local_host_name(),
+            "ts": int(time.time()), "resources": resources}
+
+
+def _first_key(path):
+    for line in read(path or "").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            return line
+    return ""
+
+
+def fetch_remote_host(host):
+    """One agent poll. Raises on any failure; the error surfaced to
+    callers is a bare class/code, never the URL or key."""
+    url = host["metrics_url"]
+    if host.get("disk_paths"):
+        from urllib.parse import quote
+        spec = ",".join(f"{d['label']}|{d['path']}"
+                        for d in host["disk_paths"])
+        url += ("&" if "?" in url else "?") + "disk_paths=" + quote(spec)
+    headers = {"Accept": "application/json"}
+    key = _first_key(host.get("key_file") or API_KEY_FILE)
+    if key:
+        headers["X-API-Key"] = key
+    req = urllib.request.Request(url, headers=headers)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=HOST_TIMEOUT_S) as r:
+        data = json.loads(r.read(262144))
+    res = data.get("resources") if isinstance(data, dict) else None
+    if not isinstance(res, dict) or res.get("cpu_pct") is None:
+        raise ValueError("bad_shape")
+    return res
+
+
+_host_fetch = fetch_remote_host  # seam for tests / benchmark fakes
+
+
+def refresh_remote_hosts(hosts, block=True):
+    """Poll stale/missing remote hosts in parallel (timeout each).
+    block=False serves whatever is cached (possibly stale/none) and
+    refreshes in the background — the dashboard never waits on a
+    remote host. Failures
+    keep the last good resources (stale-on-error)."""
+    now = time.time()
+    todo = [h for h in hosts if h.get("metrics_url") and
+            now - _host_cache.get(h["name"], {}).get("t", 0) >= HOST_CACHE_S]
+    if not todo:
+        return
+    def one(h):
+        try:
+            res = _host_fetch(h)
+            with _host_lock:
+                _host_cache[h["name"]] = {"t": time.time(),
+                                          "resources": res, "error": None}
+        except Exception as e:
+            code = getattr(e, "code", None)
+            err = f"http_{code}" if code else type(e).__name__
+            with _host_lock:
+                prev = _host_cache.get(h["name"], {})
+                _host_cache[h["name"]] = {
+                    "t": prev.get("t", 0),
+                    "resources": prev.get("resources"), "error": err,
+                    "error_t": time.time()}
+        finally:
+            with _host_lock:
+                _host_refreshing.discard(h["name"])
+    with _host_lock:
+        todo = [h for h in todo if h["name"] not in _host_refreshing]
+        _host_refreshing.update(h["name"] for h in todo)
+    if not todo:
+        return
+    if not block:
+        for h in todo:
+            threading.Thread(target=one, args=(h,), daemon=True).start()
+        return
+    ths = [threading.Thread(target=one, args=(h,), daemon=True)
+           for h in todo]
+    [t.start() for t in ths]
+    [t.join(HOST_TIMEOUT_S + 1) for t in ths]
+
+
+def _iso_ts(s):
+    try:
+        return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc).timestamp()
+    except Exception:
+        return None
+
+
+def _compact_job(it, med, fallback, now):
+    started = it.get("started_at")
+    if isinstance(started, (int, float)):
+        start_ts = started
+    else:
+        start_ts = _iso_ts(it.get("job_started_at") or started or "")
+    elapsed = it.get("elapsed_min")
+    if elapsed is None and start_ts:
+        elapsed = round(max(0.0, (now - start_ts) / 60), 1)
+    eta = it.get("eta_finish_min")
+    if eta is None and elapsed is not None:
+        eta = round(max(0.5, med.get(it.get("workflow"), fallback)
+                        - elapsed), 1)
+    steps = it.get("steps")
+    progress = None
+    if steps and steps.get("total"):
+        progress = round(100.0 * steps.get("done", 0) / steps["total"], 1)
+    return {"repo": it.get("repo") or it.get("repository"),
+            "pr_number": it.get("pr_number"),
+            "pr_title": it.get("title") or it.get("pr_title"),
+            "workflow": it.get("workflow"),
+            "job_name": it.get("job_name") or it.get("name"),
+            "branch": it.get("branch"), "run_id": it.get("run_id"),
+            "run_number": it.get("run_number"),
+            "html_url": it.get("html_url"),
+            "runner_name": it.get("runner_name"),
+            "host": it.get("host") or (host_of(it["runner_name"])
+                                       if it.get("runner_name") else None),
+            "elapsed_min": elapsed, "eta_finish_min": eta,
+            "steps": steps, "progress_pct": progress}
+
+
+def hosts_payload(c, live=None, snap=None, local_metrics=None,
+                  block_remote=False):
+    """Hub aggregation: every registry host (plus any fleet host not
+    yet in the registry, so nobody is invisible) in identical form —
+    resources, registrations with their current job, queue that can
+    land there. Live GitHub data when given, else the persisted fleet
+    snapshot + webhook queue. No metrics_url/key_file ever leaves."""
+    now = time.time()
+    cfg, reg_err = load_hosts()
+    refresh_remote_hosts(cfg, block=block_remote)
+    if live is not None:
+        fleet = live.get("fleet") or []
+        currents = live.get("currents") or \
+            ([live["current"]] if live.get("current") else [])
+        queued_raw = live.get("queued") or []
+    else:
+        snap = snap if snap is not None else queue_snapshot(c)
+        fleet_snap = load_fleet_snapshot(c)
+        fleet = (fleet_snap or {}).get("fleet") or []
+        currents = snap.get("running") or []
+        queued_raw = snap.get("queued") or []
+    try:
+        med, fallback = workflow_medians(c)
+    except Exception:
+        med, fallback = {}, 5.0
+    canon = {}
+    for h in cfg:
+        canon[h["name"]] = h["name"]
+        for a in h["aliases"]:
+            canon[a] = h["name"]
+    def canonical(name):
+        return canon.get(str(name or "").lower(), str(name or "").lower())
+    jobs_by_runner, jobs_by_host = {}, {}
+    for cur in currents:
+        if not cur:
+            continue
+        job = _compact_job(cur, med, fallback, now)
+        job["host"] = canonical(job["host"]) if job["host"] else None
+        if job["runner_name"]:
+            jobs_by_runner.setdefault(job["runner_name"], job)
+        if job["host"]:
+            jobs_by_host.setdefault(job["host"], []).append(job)
+    queue = []
+    for q in queued_raw:
+        item = _compact_job(q, med, fallback, now)
+        item.update({
+            "wait_min": q.get("wait_min"),
+            "position": q.get("position"),
+            "eta_start_min": q.get("eta_start_min"),
+            "eligible_hosts": [canonical(h) for h in
+                               (q.get("eligible_hosts") or [])]
+                              if q.get("eligible_hosts") is not None
+                              else None})
+        queue.append(item)
+    regs_by_host = {}
+    for r in fleet:
+        regs_by_host.setdefault(canonical(_reg_host(r)), []).append(r)
+    names = [h["name"] for h in cfg]
+    for hname in sorted(regs_by_host):
+        if hname and hname not in names:
+            cfg.append({"name": hname, "label": hname,
+                        "metrics_url": None, "key_file": None,
+                        "disk_paths": [], "aliases": [], "local": False,
+                        "unregistered": True})
+            names.append(hname)
+    hosts = []
+    for h in cfg:
+        regs = []
+        online = busy = idle = 0
+        for r in sorted(regs_by_host.get(h["name"], []),
+                        key=lambda x: x.get("name") or ""):
+            is_on = r.get("status") == "online"
+            is_busy = bool(is_on and r.get("busy"))
+            online += is_on; busy += is_busy; idle += is_on and not is_busy
+            regs.append({
+                "name": r.get("name"), "repo": r.get("repo"),
+                "status": r.get("status"), "busy": bool(r.get("busy")),
+                "labels": r.get("labels") or [],
+                "state": "busy" if is_busy else
+                         "idle" if is_on else "offline",
+                "current_job": jobs_by_runner.get(r.get("name"))})
+        # A current job whose registration is not in the fleet read
+        # still shows under its host (who is working on what).
+        known = {r["name"] for r in regs}
+        orphan_jobs = [j for j in jobs_by_host.get(h["name"], [])
+                       if j["runner_name"] not in known]
+        if h["local"]:
+            res = host_metrics(c, h["disk_paths"],
+                               m=local_metrics)["resources"]
+            agent = {"online": True, "stale": False, "age_s": 0,
+                     "error": None}
+        elif h.get("metrics_url"):
+            cached = _host_cache.get(h["name"], {})
+            res = cached.get("resources")
+            age = int(now - cached["t"]) if cached.get("t") else None
+            agent = {"online": bool(res) and not cached.get("error"),
+                     "stale": bool(res) and (age is None or
+                                             age >= HOST_CACHE_S or
+                                             bool(cached.get("error"))),
+                     "age_s": age, "error": cached.get("error")}
+        else:
+            res, agent = None, {"online": bool(online), "stale": False,
+                                "age_s": None, "error": "no_agent"}
+        hosts.append({
+            "name": h["name"], "label": h["label"], "local": h["local"],
+            "unregistered": bool(h.get("unregistered")),
+            "online": agent["online"] or bool(online),
+            "agent_online": agent["online"], "stale": agent["stale"],
+            "age_s": agent["age_s"], "error": agent["error"],
+            "resources": res,
+            "registrations": regs,
+            "registrations_online": online,
+            "registrations_busy": busy, "registrations_idle": idle,
+            "state": "busy" if busy else "idle" if online else
+                     "online" if agent["online"] else "offline",
+            "current_jobs": [r["current_job"] for r in regs
+                             if r["current_job"]] + orphan_jobs,
+            "queue_eligible": [q for q in queue
+                               if q["eligible_hosts"] and
+                               h["name"] in q["eligible_hosts"]]})
+    summary = {"hosts": len(hosts),
+               "online_hosts": sum(1 for h in hosts if h["online"]),
+               "busy_hosts": sum(1 for h in hosts
+                                 if h["registrations_busy"]),
+               "idle_hosts": sum(1 for h in hosts if h["online"]
+                                 and not h["registrations_busy"]),
+               "registrations": sum(len(h["registrations"])
+                                    for h in hosts),
+               "queue_depth": len(queue)}
+    return {"ts": int(now), "hosts": hosts, "queue": queue,
+            "summary": summary, "registry_error": reg_err,
+            "cache_ttl_s": HOST_CACHE_S}
+
+
+def cached_local_metrics(c):
+    """metrics() via the 30s kv cache /api/v1/status already used, so
+    /api/v1/hosts does not recompute local resources every poll."""
+    row = c.execute("SELECT v FROM kv WHERE k='v1_metrics'").fetchone()
+    cached = json.loads(row[0]) if row else None
+    if cached and time.time() - cached["ts"] < 30:
+        return cached["m"]
+    m = metrics(c)
+    c.execute("INSERT OR REPLACE INTO kv VALUES('v1_metrics',?)",
+              (json.dumps({"ts": time.time(), "m": m}),))
+    c.commit()
+    return m
+
+
+def hosts_summary(payload):
+    """Compact per-host line for /api/v1/status (cheap: cache only)."""
+    out = []
+    for h in payload.get("hosts") or []:
+        r = h.get("resources") or {}
+        out.append({"name": h["name"], "label": h["label"],
+                    "local": h["local"], "online": h["online"],
+                    "stale": h["stale"], "age_s": h["age_s"],
+                    "state": h["state"], "cpu_pct": r.get("cpu_pct"),
+                    "ram_pct": r.get("ram_pct"),
+                    "disk_pct": r.get("disk_pct"),
+                    "registrations_online": h["registrations_online"],
+                    "registrations_busy": h["registrations_busy"],
+                    "registrations_idle": h["registrations_idle"],
+                    "current_jobs": [
+                        {"repo": j.get("repo"),
+                         "pr_number": j.get("pr_number"),
+                         "workflow": j.get("workflow"),
+                         "job_name": j.get("job_name"),
+                         "elapsed_min": j.get("elapsed_min"),
+                         "eta_finish_min": j.get("eta_finish_min")}
+                        for j in h["current_jobs"]]})
+    return out
+
+
+
 CACHE_CATALOG = [
     # (path, label, kind, needed_for)
     ("{home}/.cache/trivy", "Trivy DB cache", "cache",
@@ -2541,6 +3016,7 @@ def build_status_body(rng):
             online_hosts=_fs.get("online_hosts") if _fs else None,
             busy_hosts=_fs.get("busy_hosts") if _fs else None)
         body = json.dumps({
+            "hosts": hosts_payload(c, live=live, local_metrics=m),
             "metrics": m, "samples": samples, "sample_bucket_s": bucket,
             "jobs": jobs, "running": running,
             "running_jobs": running_jobs, "totals": totals,
@@ -2592,6 +3068,7 @@ def status_body_cached(rng):
 
             def _refresh():
                 try:
+                    refresh_remote_hosts(load_hosts()[0], block=True)
                     body = build_status_body(rng)
                     _status_cache[rng] = (time.time(), body)
                     _persist_status(rng, body)
@@ -2613,6 +3090,7 @@ def status_body_cached(rng):
             return status_body_cached(rng)
     except Exception:
         pass
+    refresh_remote_hosts(load_hosts()[0], block=False)
     body = build_status_body(rng)
     _status_cache[rng] = (time.time(), body)
     _persist_status(rng, body)
@@ -2975,12 +3453,24 @@ class H(BaseHTTPRequestHandler):
                                "application/json", status=429,
                                extra={"Retry-After": "60"})
                 return
+            if u.path == "/api/v1/hosts":
+                # Poll remotes (parallel, cached) BEFORE the lock so a
+                # slow/dead host never stalls other API callers.
+                refresh_remote_hosts(load_hosts()[0], block=True)
             with lock:
                 c = db()
-                snap = queue_snapshot(c)
+                snap = None if u.path == "/api/v1/host-metrics" \
+                    else queue_snapshot(c)
                 _q = parse_qs(u.query)
                 _repo = (_q.get("repo") or [""])[0]
-                if u.path == "/api/v1/queue":
+                if u.path == "/api/v1/host-metrics":
+                    _dp = (_q.get("disk_paths") or [""])[0]
+                    out = host_metrics(
+                        c, parse_disk_paths_param(_dp) if _dp else None)
+                elif u.path == "/api/v1/hosts":
+                    out = hosts_payload(
+                        c, snap=snap, local_metrics=cached_local_metrics(c))
+                elif u.path == "/api/v1/queue":
                     out = snap
                     if _repo:
                         out = {**snap,
@@ -3095,17 +3585,7 @@ class H(BaseHTTPRequestHandler):
                         _sql + " ORDER BY ts DESC LIMIT ?",
                         (*_args, lim))]}
                 elif u.path in ("/api/v1/status", "/api/v1/health"):
-                    row = c.execute(
-                        "SELECT v FROM kv WHERE k='v1_metrics'").fetchone()
-                    cached = json.loads(row[0]) if row else None
-                    if cached and time.time() - cached["ts"] < 30:
-                        m = cached["m"]
-                    else:
-                        m = metrics(c)
-                        c.execute(
-                            "INSERT OR REPLACE INTO kv VALUES('v1_metrics',?)",
-                            (json.dumps({"ts": time.time(), "m": m}),))
-                        c.commit()
+                    m = cached_local_metrics(c)
                     totals = c.execute(
                         "SELECT COUNT(*), COALESCE(SUM(duration_min),0), "
                         "SUM(result='Succeeded'), SUM(result='Failed') "
@@ -3122,6 +3602,8 @@ class H(BaseHTTPRequestHandler):
                         "next_eta_start_min": (snap["queued"][0].get("eta_start_min")
                                                if snap["queued"] else 0),
                         "fleet": snap.get("fleet"),
+                        "hosts": hosts_summary(hosts_payload(
+                            c, snap=snap, local_metrics=m)),
                         "prs_in_flight": len(snap["prs"]),
                         "server": {"hostname": m["hostname"],
                                    "cpu_pct": m["cpu_pct"],
@@ -3186,6 +3668,7 @@ class H(BaseHTTPRequestHandler):
                 "/api/v1/events", "/api/v1/disk", "/api/v1/versions",
                 "/api/v1/cleanup-plan", "/api/v1/analysis", "/api/v1/jobs",
                 "/api/v1/workflows", "/api/v1/summary", "/api/v1/scale-to-zero",
+                "/api/v1/hosts", "/api/v1/host-metrics",
                 "/api/webhook/github")}
             body = json.dumps({"openapi": "3.0.3",
                                "info": {"title": "Self Runner Manager",

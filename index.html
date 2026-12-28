@@ -120,6 +120,22 @@ html[dir=ltr] .legend i{margin-left:0;margin-right:5px}
 .fpill.ok{background:var(--pill-ok);color:var(--grn)}
 .fpill.warn{background:var(--pill-run);color:var(--amb)}
 .fpill.info{background:var(--track);color:var(--mut)}
+
+.hosts{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:14px;margin-bottom:14px}
+.host-card{min-width:0;overflow:hidden}
+.hhead{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:15px;margin-bottom:4px;overflow-wrap:anywhere}
+.hrow{display:flex;align-items:center;gap:10px;font-size:12.5px;margin:8px 0;min-width:0}
+.hrow .hl{flex:0 0 92px;color:var(--mut);overflow-wrap:anywhere}
+.hrow .bar{flex:1;margin:0;min-width:40px}
+.hrow .hv{flex:0 1 auto;direction:ltr;text-align:left;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.hcores{display:flex;gap:3px;align-items:flex-end;height:26px;margin:2px 0 4px 102px;direction:ltr}
+.hcores span{flex:1;max-width:22px;height:100%;background:var(--track);border-radius:3px;display:flex;align-items:flex-end;overflow:hidden}
+.hcores i{display:block;width:100%;background:linear-gradient(180deg,var(--acc),var(--acc2))}
+.hnote{font-size:12.5px;color:var(--mut);line-height:1.9;overflow-wrap:anywhere;margin-top:6px}
+.hreg{font-size:13px;line-height:1.9;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.hjob{font-size:12.5px;line-height:1.9;background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin-top:6px;overflow-wrap:anywhere}
+.hjob a{color:var(--acc);text-decoration:none}
+@media(max-width:640px){.hosts{grid-template-columns:minmax(0,1fr)}.hrow .hl{flex-basis:72px}.hcores{margin-left:82px}}
 </style>
 
 <style id="mobile-upgrade">
@@ -196,6 +212,8 @@ img,canvas,svg{max-width:100%}
 </header>
 
 <div class="live" id="live">{{k011}}</div>
+<h2 id="sec-hosts">{{k321}}</h2>
+<div class="hosts" id="hosts">…</div>
 <div id="alerts"></div>
 <div class="gauges" id="gauges"></div>
 <div class="grid" id="cards"></div>
@@ -587,6 +605,65 @@ function filteredJobs(d){
 const ghRepo=j=>j.repository||'';
 const prLink=(repo,num,title)=>num?`<a class="ltr" target="_blank" rel="noopener" href="https://github.com/${esc(repo)}/pull/${num}">PR #${num}${title?' — '+esc(title):''}</a>`:'';
 const runLink=j=>j.run_id?`<a class="ltr" target="_blank" rel="noopener" href="https://github.com/${esc(ghRepo(j))}/actions/runs/${esc(j.run_id)}">run #${esc(j.run_number||j.run_id)}</a>`:'';
+function hostBar(label,p,val){
+  const w=p==null?0:Math.max(0,Math.min(100,p));
+  const col=w>=90?'var(--red)':w>=75?'var(--amb)':'';
+  return `<div class="hrow"><span class="hl">${esc(label)}</span><span class="bar"><i style="width:${w}%${col?';background:'+col:''}"></i></span><span class="hv">${val}</span></div>`}
+function hostJob(j){
+  if(!j)return '';
+  const steps=j.steps&&j.steps.total?` · ${tr('k218')}${faNum(j.steps.done)}${tr('k219')}${faNum(j.steps.total)}${j.steps.current?' · '+esc(j.steps.current):''}`:'';
+  return `<div class="hjob">🟠 <b>${esc(j.workflow||'')}</b>${j.job_name?' · '+esc(j.job_name):''}`+
+    (j.pr_number?' · '+prLink(j.repo||'',j.pr_number,''):'')+
+    (j.html_url?` · <a class="ltr" target="_blank" rel="noopener" href="${esc(j.html_url)}">run #${esc(j.run_number||j.run_id||'')}</a>`:'')+
+    `<br><span class="ltr mut">${esc(j.repo||'')}${j.branch?' · '+esc(j.branch):''}</span>`+
+    (j.elapsed_min!=null?` · ${tr('k330')} ${faNum(j.elapsed_min)}${tr('k221')}`:'')+
+    (j.eta_finish_min!=null?` · ${tr('k331')}${faNum(j.eta_finish_min)}${tr('k221')}`:'')+steps+
+    (j.progress_pct!=null?hostBar(tr('k336'),j.progress_pct,faNum(j.progress_pct)+'%'):'')+`</div>`}
+function renderHosts(d){
+  const el=$('hosts');if(!el)return;
+  let hosts=(d.hosts&&d.hosts.hosts)||null;
+  if(!hosts){ // old cached body: local host only, same card form
+    const m=d.metrics;
+    hosts=[{name:'local',label:m.hostname||'local',local:true,online:true,state:d.running?'busy':'idle',
+      resources:{cpu_pct:m.cpu_pct,cpu_cores:m.cpu_cores,cpu_per_core:m.cpu_per_core,load:m.load,uptime_s:m.uptime_s,
+        ram_total:m.ram_total,ram_used:m.ram_used,ram_available:m.ram_available,ram_pct:pct(m.ram_used,m.ram_total),
+        swap_total:m.swap_total,swap_used:m.swap_used,swap_pct:m.swap_total?pct(m.swap_used,m.swap_total):null,
+        disks:[{label:'/',pct:m.disk_pct,used:m.disk_used,total:m.disk_total,avail:m.disk_avail}],
+        rx_rate:m.rx_rate,tx_rate:m.tx_rate,rx_total:m.rx_total,tx_total:m.tx_total},
+      registrations:[],current_jobs:[],queue_eligible:[]}]}
+  el.innerHTML=hosts.map(h=>{
+    const r=h.resources;
+    const dot=h.state==='busy'?'🟠':h.online?'🟢':'🔴';
+    const stateTxt=h.state==='busy'?tr('k334'):h.state==='idle'?tr('k333'):h.online?tr('k335'):tr('k332');
+    let body='';
+    if(r){
+      body+=hostBar('CPU',r.cpu_pct,faNum(r.cpu_pct??'–')+'%');
+      if(r.cpu_per_core&&r.cpu_per_core.length)
+        body+=`<div class="hcores">`+r.cpu_per_core.map((v,i)=>`<span title="cpu${i} ${v}%"><i style="height:${Math.max(8,Math.min(100,v))}%"></i></span>`).join('')+`</div>`;
+      body+=hostBar('RAM',r.ram_pct,`${fmtB(r.ram_used)}${tr('k129')}${fmtB(r.ram_total)}`);
+      body+=hostBar(tr('k325'),r.swap_pct,r.swap_total?`${fmtB(r.swap_used)}${tr('k129')}${fmtB(r.swap_total)}`:'–');
+      (r.disks||[]).forEach(dk=>{body+=hostBar(tr('k179')+' '+dk.label,dk.pct,`${faNum(dk.pct)}% · ${fmtB(dk.avail)}${tr('k180')}`)});
+      body+=`<div class="hnote">${r.cpu_cores?faNum(r.cpu_cores)+tr('k178'):''}${r.load?faNum(r.load[0])+' / '+faNum(r.load[1])+' / '+faNum(r.load[2]):''}`+
+        (r.uptime_s!=null?` · ${tr('k327')} ${fmtUp(r.uptime_s)}`:'')+
+        `<br>${tr('k181')} ↓ ${fmtB(r.rx_rate)}/s ↑ ${fmtB(r.tx_rate)}/s · ↓ ${fmtB(r.rx_total)} ↑ ${fmtB(r.tx_total)}</div>`;
+    }else{
+      body+=`<div class="hnote">${h.error==='no_agent'?tr('k324'):tr('k323')}${h.error&&h.error!=='no_agent'?' ('+esc(h.error)+')':''}</div>`;
+    }
+    const regs=h.registrations||[];
+    body+=regs.length?regs.map(reg=>
+      `<div class="hreg">${reg.state==='busy'?'🟠':reg.state==='idle'?'🟢':'🔴'} <b>${esc(reg.name)}</b> <span class="ltr mut">${esc(reg.repo||'')}</span> <span class="mut">${reg.state==='busy'?tr('k334'):reg.state==='idle'?tr('k333'):tr('k332')}</span>`+
+      (reg.current_job?hostJob(reg.current_job):'')+`</div>`).join('')
+      :`<div class="hnote">${tr('k328')}</div>`;
+    const known=new Set(regs.map(x=>x.name));
+    body+=(h.current_jobs||[]).filter(j=>!known.has(j.runner_name)).map(hostJob).join('');
+    const q=h.queue_eligible||[];
+    if(q.length)body+=`<div class="hnote">${tr('k329')}: `+q.map(x=>
+      `⏳ ${esc(x.workflow||'')}${x.pr_number?' '+prLink(x.repo||'',x.pr_number,''):''} <span class="ltr mut">${esc(x.repo||'')}</span>${x.eta_start_min!=null?' · ETA '+faNum(x.eta_start_min)+tr('k221'):''}`).join('<br>')+`</div>`;
+    return `<div class="card host-card"><div class="hhead"><span>${dot} <b>${esc(h.label||h.name)}</b> <span class="ltr mut">${esc(h.name)}</span></span>`+
+      `<span>${h.local?`<span class="pill ok">${tr('k313')}</span> `:''}<span class="mut">${stateTxt}</span></span></div>`+
+      `<div class="hnote">${tr('k314')}${faNum(h.registrations_online||0)}${tr('k315')}${faNum(h.registrations_busy||0)}${tr('k316')}${faNum(h.registrations_idle||0)}`+
+      (h.stale?`${tr('k322')}${h.age_s!=null?faNum(h.age_s)+tr('k209'):''}`:'')+
+      (h.error&&r?` · ${tr('k323')} (${esc(h.error)})`:'')+`</div>`+body+`</div>`}).join('')}
 function renderLive(d){
   const L=d.live||{},cur=L.current,r=d.running;
   const st=L.state||(r?'busy':'idle');
@@ -1061,7 +1138,7 @@ function render(d){
     Object.entries(v.tools||{}).filter(([,x])=>x).map(([k,x])=>`<span class="ltr">${esc(k)}: ${esc(x)}</span>`).join('<br>');
   $('slowSteps').innerHTML=(a.slowest_steps||[]).map(st=>
     `<b style="color:var(--txt)">${esc(st.step_name)}</b> · ${tr('k269')}${faNum(st.avg_s)}${tr('k270')}${faNum(st.max_s)}${tr('k271')}${faNum(st.n)}`).join('<br>')||'–';
-  renderLive(d);renderInsights(d);renderWave4(d);
+  renderHosts(d);renderLive(d);renderInsights(d);renderWave4(d);
   drawResource(d);drawNet(d);drawQuota(d);drawHeat(a);drawCal(a);
   const sel=$('fWf'),cur=sel.value;
   sel.innerHTML=tr('k199')+a.workflows.map(w=>`<option ${w.workflow===cur?'selected':''}>${esc(w.workflow)}</option>`).join('');

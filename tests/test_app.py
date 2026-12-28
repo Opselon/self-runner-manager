@@ -699,3 +699,247 @@ class TestMultiRunnerFleet(unittest.TestCase):
             c.close()
         finally:
             app.DB = old; app._db_ready = False
+
+
+def _fake_metrics(**kw):
+    m = {"hostname": "geneva-box", "ts": 1700000000,
+         "app_version": app.APP_VERSION, "runner_name": "geneva-runner-x",
+         "uptime_s": 90061, "cpu_pct": 42.0, "cpu_cores": 2,
+         "cpu_per_core": [50.0, 34.0], "cpu_steal_pct": 0.0,
+         "cpu_iowait_pct": 1.0, "load": [1.5, 1.0, 0.5],
+         "ram_total": 4000, "ram_used": 3000, "ram_available": 1000,
+         "swap_total": 2000, "swap_used": 500,
+         "disk_total": 10000, "disk_used": 8000, "disk_avail": 2000,
+         "disk_pct": 80.0, "rx_rate": 100, "tx_rate": 50,
+         "rx_total": 12345, "tx_total": 6789}
+    m.update(kw)
+    return m
+
+
+class TestMultiHost(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._old = (app.HOSTS_FILE, app.HOST_NAME, app.HOST_LABEL,
+                     app._host_fetch, app.DB, app._db_ready)
+        self.tmp = tempfile.mkdtemp()
+        app.HOST_NAME = "geneva"; app.HOST_LABEL = "Geneva"
+        app.DB = os.path.join(self.tmp, "t.db"); app._db_ready = False
+        app._host_cache.clear(); app._host_refreshing.clear()
+        app._agent_metrics_cache.clear()
+        self.c = app.db()
+
+    def tearDown(self):
+        self.c.close()
+        (app.HOSTS_FILE, app.HOST_NAME, app.HOST_LABEL,
+         app._host_fetch, app.DB, app._db_ready) = self._old
+        app._host_cache.clear(); app._host_refreshing.clear()
+        app._agent_metrics_cache.clear()
+
+    def _registry(self, hosts):
+        import json as _json
+        path = os.path.join(self.tmp, "hosts.json")
+        with open(path, "w") as f:
+            _json.dump({"hosts": hosts}, f)
+        app.HOSTS_FILE = path
+        return path
+
+    def test_registry_parsing_local_auto_and_dedupe(self):
+        hosts = app.parse_hosts_registry({"hosts": [
+            {"name": "Hetzner", "label": "Hetzner DE",
+             "metrics_url": "http://10.0.0.2:18080/api/v1/host-metrics",
+             "key_file": "/etc/runner-status/hetzner-key",
+             "disk_paths": [{"label": "root", "path": "/"},
+                            {"label": "bad", "path": "relative"}]},
+            {"name": "hetzner", "metrics_url": "http://dup/"},
+            {"name": "bad url", "metrics_url": "ftp://x/"},
+            {"name": "evil", "metrics_url": "javascript:alert(1)"},
+        ]}, local_name="geneva")
+        self.assertEqual([h["name"] for h in hosts], ["geneva", "hetzner"])
+        self.assertTrue(hosts[0]["local"])
+        self.assertIsNone(hosts[0]["metrics_url"])
+        self.assertEqual(hosts[1]["disk_paths"],
+                         [{"label": "root", "path": "/"}])
+        # Bare list form + local entry with a URL is still local.
+        hosts = app.parse_hosts_registry(
+            [{"name": "geneva", "label": "Geneva",
+              "metrics_url": "http://self/"}], local_name="geneva")
+        self.assertEqual(len(hosts), 1)
+        self.assertTrue(hosts[0]["local"])
+        self.assertIsNone(hosts[0]["metrics_url"])
+        # No registry at all: just the local host.
+        self.assertEqual([h["name"] for h in
+                          app.parse_hosts_registry(None, "geneva")],
+                         ["geneva"])
+
+    def test_host_metrics_shape(self):
+        out = app.host_metrics(self.c, disk_paths=[
+            {"label": "root", "path": "/"},
+            {"label": "tmp", "path": self.tmp}],
+            m=_fake_metrics())
+        self.assertEqual(out["host"], "geneva")
+        r = out["resources"]
+        for k in ("cpu_pct", "cpu_cores", "cpu_per_core", "load",
+                  "ram_total", "ram_used", "ram_available", "ram_pct",
+                  "swap_total", "swap_used", "swap_pct", "disk_total",
+                  "disk_used", "disk_avail", "disk_pct", "disks",
+                  "uptime_s", "rx_rate", "tx_rate", "rx_total",
+                  "tx_total", "hostname", "ts"):
+            self.assertIn(k, r, k)
+        self.assertEqual(r["ram_pct"], 75.0)
+        self.assertEqual(r["swap_pct"], 25.0)
+        self.assertEqual(r["disks"][0]["label"], "root")
+        self.assertEqual([d["label"] for d in r["disks"]], ["root", "tmp"])
+        self.assertGreater(r["disks"][1]["total"], 0)
+        # Hub->agent disk_paths param round-trips, junk dropped.
+        self.assertEqual(
+            app.parse_disk_paths_param("root|/,data|/var/lib,xx,rel|no"),
+            [{"label": "root", "path": "/"},
+             {"label": "data", "path": "/var/lib"}])
+
+    def test_agent_metrics_memoized_10s(self):
+        calls = []
+        old = app.metrics
+        app.metrics = lambda c: calls.append(1) or _fake_metrics()
+        try:
+            app.host_metrics(self.c, [])
+            app.host_metrics(self.c, [])
+        finally:
+            app.metrics = old
+        self.assertEqual(len(calls), 1)
+
+    def _live(self):
+        import time as _t
+        now = int(_t.time())
+        return {"fleet": _fleet(), "currents": [
+            {"repo": "o/leadgen", "pr_number": 12, "workflow": "CI",
+             "job_name": "build", "branch": "feat/x", "run_id": 99,
+             "run_number": 7, "html_url": "https://gh/runs/99",
+             "runner_name": "hetzner-runner-leadgen",
+             "host": "hetzner", "started_at": now - 600,
+             "steps": {"done": 3, "total": 6, "current": "test"}},
+            {"repo": "o/leadgen", "pr_number": 11, "workflow": "CI",
+             "job_name": "build", "runner_name": "geneva-runner-leadgen",
+             "host": "geneva", "started_at": now - 300}],
+            "queued": [{"repo": "o/leadgen", "pr_number": 13,
+                        "workflow": "CI", "wait_min": 2.0,
+                        "eta_start_min": 5.0,
+                        "eligible_hosts": ["geneva", "hetzner"]}]}
+
+    def test_aggregation_fake_remote_and_cache(self):
+        self._registry([
+            {"name": "geneva", "label": "Geneva"},
+            {"name": "hetzner", "label": "Hetzner",
+             "metrics_url": "http://10.0.0.2:18080/api/v1/host-metrics",
+             "key_file": "/etc/runner-status/hetzner-key"}])
+        calls = []
+        def fake(host):
+            calls.append(host["name"])
+            return app.host_metrics(
+                self.c, [], m=_fake_metrics(hostname="hetzner-box",
+                                            cpu_pct=77.0))["resources"]
+        app._host_fetch = fake
+        out = app.hosts_payload(self.c, live=self._live(),
+                                local_metrics=_fake_metrics(),
+                                block_remote=True)
+        self.assertEqual([h["name"] for h in out["hosts"]],
+                         ["geneva", "hetzner"])
+        g, h = out["hosts"]
+        # Identical resource shape on both hosts.
+        self.assertEqual(set(g["resources"]), set(h["resources"]))
+        self.assertEqual(h["resources"]["cpu_pct"], 77.0)
+        self.assertTrue(h["online"]); self.assertFalse(h["stale"])
+        self.assertEqual((h["registrations_online"],
+                          h["registrations_busy"],
+                          h["registrations_idle"]), (2, 1, 1))
+        job = h["current_jobs"][0]
+        self.assertEqual((job["repo"], job["pr_number"],
+                          job["workflow"]), ("o/leadgen", 12, "CI"))
+        self.assertAlmostEqual(job["elapsed_min"], 10.0, delta=0.2)
+        self.assertIsNotNone(job["eta_finish_min"])
+        self.assertEqual(job["progress_pct"], 50.0)
+        reg = next(r for r in h["registrations"] if r["busy"])
+        self.assertEqual(reg["current_job"]["pr_number"], 12)
+        idle = next(r for r in h["registrations"] if not r["busy"])
+        self.assertIsNone(idle["current_job"])
+        self.assertEqual([q["pr_number"] for q in h["queue_eligible"]],
+                         [13])
+        self.assertEqual(out["queue"][0]["eligible_hosts"],
+                         ["geneva", "hetzner"])
+        self.assertEqual(out["summary"]["online_hosts"], 2)
+        # Secrets/URLs never leave the hub.
+        import json as _json
+        blob = _json.dumps(out)
+        self.assertNotIn("10.0.0.2", blob)
+        self.assertNotIn("hetzner-key", blob)
+        # 15s cache: second payload does not re-poll.
+        app.hosts_payload(self.c, live=self._live(),
+                          local_metrics=_fake_metrics(), block_remote=True)
+        self.assertEqual(calls, ["hetzner"])
+        # Compact summary for /api/v1/status.
+        summ = app.hosts_summary(out)
+        self.assertEqual(summ[1]["cpu_pct"], 77.0)
+        self.assertEqual(summ[1]["current_jobs"][0]["pr_number"], 12)
+
+    def test_stale_fallback_on_remote_error(self):
+        import time as _t
+        self._registry([
+            {"name": "hetzner", "label": "Hetzner",
+             "metrics_url": "http://10.0.0.2:18080/api/v1/host-metrics"}])
+        good = app.host_metrics(self.c, [], m=_fake_metrics())["resources"]
+        app._host_cache["hetzner"] = {
+            "t": _t.time() - 3600, "resources": good, "error": None}
+        def boom(host):
+            raise TimeoutError("slow")
+        app._host_fetch = boom
+        out = app.hosts_payload(self.c, live=self._live(),
+                                local_metrics=_fake_metrics(),
+                                block_remote=True)
+        h = next(x for x in out["hosts"] if x["name"] == "hetzner")
+        self.assertEqual(h["resources"]["cpu_pct"], 42.0)  # last good
+        self.assertTrue(h["stale"])
+        self.assertGreaterEqual(h["age_s"], 3590)
+        self.assertEqual(h["error"], "TimeoutError")
+        self.assertFalse(h["agent_online"])
+        self.assertTrue(h["online"])  # registrations still online
+        # Never-seen host that fails: no resources, honest offline agent.
+        app._host_cache.clear()
+        out = app.hosts_payload(self.c, live=self._live(),
+                                local_metrics=_fake_metrics(),
+                                block_remote=True)
+        h = next(x for x in out["hosts"] if x["name"] == "hetzner")
+        self.assertIsNone(h["resources"])
+        self.assertEqual(h["error"], "TimeoutError")
+
+    def test_config_only_add_host_and_unregistered_fleet_host(self):
+        # Start: local only. Fleet already sees hetzner -> shown with
+        # no_agent resources rather than invisible.
+        self._registry([{"name": "geneva", "label": "Geneva"}])
+        out = app.hosts_payload(self.c, live=self._live(),
+                                local_metrics=_fake_metrics())
+        h = next(x for x in out["hosts"] if x["name"] == "hetzner")
+        self.assertTrue(h["unregistered"])
+        self.assertIsNone(h["resources"])
+        self.assertEqual(h["error"], "no_agent")
+        self.assertEqual(len(h["registrations"]), 2)
+        # Config-only: add two remote entries, no code change, both
+        # appear with resources on the next payload.
+        self._registry([
+            {"name": "geneva", "label": "Geneva"},
+            {"name": "hetzner", "label": "Hetzner",
+             "metrics_url": "http://10.0.0.2:18080/api/v1/host-metrics"},
+            {"name": "frankfurt", "label": "Frankfurt",
+             "metrics_url": "http://10.0.0.3:18080/api/v1/host-metrics"}])
+        app._host_fetch = lambda host: app.host_metrics(
+            self.c, [], m=_fake_metrics())["resources"]
+        out = app.hosts_payload(self.c, live=self._live(),
+                                local_metrics=_fake_metrics(),
+                                block_remote=True)
+        self.assertEqual([x["name"] for x in out["hosts"]],
+                         ["geneva", "hetzner", "frankfurt"])
+        self.assertTrue(all(x["resources"] for x in out["hosts"]))
+        # Broken registry file: local host survives, error surfaced.
+        with open(app.HOSTS_FILE, "w") as f:
+            f.write("{not json")
+        hosts, err = app.load_hosts()
+        self.assertEqual([x["name"] for x in hosts], ["geneva"])
+        self.assertIsNotNone(err)
