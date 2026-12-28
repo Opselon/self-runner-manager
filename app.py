@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "22.4.0"
+APP_VERSION = "23.0.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -2463,10 +2463,84 @@ def hosts_payload(c, live=None, snap=None, local_metrics=None,
     record_host_samples(c, hosts, now)
     series = {n: pts for n, pts in host_series(c, now).items()
               if n in kept}
-    return {"ts": int(now), "hosts": hosts, "queue": queue,
+    payload = {"ts": int(now), "hosts": hosts, "queue": queue,
             "series": series,
             "summary": summary, "registry_error": reg_err,
             "cache_ttl_s": HOST_CACHE_S}
+    payload["aggregate"] = fleet_aggregate(payload)
+    return payload
+
+
+
+def fleet_aggregate(payload):
+    """Fleet-wide totals across ACTIVE hosts only (payload already
+    prunes unavailable hosts). Capacity scales with hosts: N active
+    hosts = N*24 capacity-hours per day. Percentages are weighted by
+    the resource they describe (cores for CPU, bytes for RAM/disk),
+    never a plain average of per-host percentages."""
+    hosts = [h for h in (payload.get("hosts") or []) if h.get("online")]
+    def res(h): return h.get("resources") or {}
+    def total(key):
+        vals = [res(h).get(key) for h in hosts]
+        vals = [v for v in vals if isinstance(v, (int, float))]
+        return sum(vals) if vals else None
+    cores = total("cpu_cores") or 0
+    cpu_w = sum((res(h).get("cpu_pct") or 0) * (res(h).get("cpu_cores") or 0)
+                for h in hosts if res(h).get("cpu_pct") is not None)
+    ram_t, ram_u = total("ram_total"), total("ram_used")
+    sw_t, sw_u = total("swap_total"), total("swap_used")
+    dk_t, dk_u, dk_a = (total("disk_total"), total("disk_used"),
+                        total("disk_avail"))
+    loads = [res(h).get("load") for h in hosts]
+    load1 = [x[0] for x in loads if x and x[0] is not None]
+    busy = sum(1 for h in hosts if h.get("registrations_busy"))
+    idle_regs = sum(h.get("registrations_idle") or 0 for h in hosts)
+    busy_regs = sum(h.get("registrations_busy") or 0 for h in hosts)
+    queue = payload.get("queue") or []
+    return {
+        "active_hosts": len(hosts),
+        "capacity_hours_24h": len(hosts) * 24,
+        "capacity_core_hours_24h": cores * 24,
+        "busy_hosts": busy, "idle_hosts": len(hosts) - busy,
+        "registrations": sum(h.get("registrations_online") or 0
+                             for h in hosts),
+        "busy_registrations": busy_regs,
+        "idle_registrations": idle_regs,
+        "cpu_cores_total": cores or None,
+        "cpu_pct_weighted": round(cpu_w / cores, 1) if cores else None,
+        "load1_total": round(sum(load1), 2) if load1 else None,
+        "load_per_core": round(sum(load1) / cores, 2)
+                         if load1 and cores else None,
+        "ram_total": ram_t, "ram_used": ram_u,
+        "ram_pct_weighted": round(100 * ram_u / ram_t, 1)
+                            if ram_t and ram_u is not None else None,
+        "swap_total": sw_t, "swap_used": sw_u,
+        "swap_pct_weighted": round(100 * sw_u / sw_t, 1)
+                             if sw_t and sw_u is not None else None,
+        "disk_total": dk_t, "disk_used": dk_u, "disk_avail": dk_a,
+        "disk_pct_weighted": round(100 * dk_u / dk_t, 1)
+                             if dk_t and dk_u is not None else None,
+        "rx_rate_total": total("rx_rate"), "tx_rate_total": total("tx_rate"),
+        "queue_depth": len(queue),
+        "queue_per_idle_registration": round(len(queue) / idle_regs, 2)
+                                       if idle_regs else None,
+        "drain_slots": idle_regs,
+        "host_names": [h["name"] for h in hosts],
+        "basis": "active hosts only; unavailable hosts excluded; "
+                 "capacity_hours_24h = active_hosts * 24",
+    }
+
+
+def fleet_payload(c, snap=None, host=None):
+    payload = hosts_payload(c, snap=snap,
+                            local_metrics=cached_local_metrics(c))
+    out = {"ts": payload["ts"], "aggregate": fleet_aggregate(payload),
+           "hosts": payload["hosts"], "queue": payload["queue"],
+           "summary": payload["summary"]}
+    if host:
+        out["hosts"] = [h for h in out["hosts"] if h["name"] == host]
+        out["host_found"] = bool(out["hosts"])
+    return out
 
 
 def cached_local_metrics(c):
@@ -3471,7 +3545,7 @@ DEBUG_CHECKS = [
 
 
 def kpis(c):
-    """20 KPIs, cached 30s in kv."""
+    """KPIs incl. fleet aggregates, cached 30s in kv."""
     now = time.time()
     row = c.execute("SELECT v FROM kv WHERE k='kpis'").fetchone()
     if row:
@@ -3480,6 +3554,11 @@ def kpis(c):
             return cached
     a = analysis(c); snap = queue_snapshot(c)
     inv = disk_inventory(c)
+    try:
+        _agg = fleet_aggregate(hosts_payload(
+            c, snap=snap, local_metrics=cached_local_metrics(c)))
+    except Exception:
+        _agg = {}
     vals = [
         ("success_24h_pct", a["24h"]["success_pct"], "%"),
         ("success_7d_pct", a["7d"]["success_pct"], "%"),
@@ -3499,13 +3578,20 @@ def kpis(c):
         ("workflows_tracked", len(a.get("workflows_30d") or []), "count"),
         ("failure_categories_7d", len(a.get("failure_categories_7d") or {}), "count"),
         ("slowest_step_s", (a.get("slowest_steps") or [{}])[0].get("median_s"), "s"),
-        ("fleet_online_hosts", (snap.get("fleet") or {}).get("online_hosts"), "count"),
-        ("fleet_busy_hosts", (snap.get("fleet") or {}).get("busy_hosts"), "count"),
+        ("fleet_active_hosts", _agg.get("active_hosts"), "count"),
+        ("fleet_capacity_hours_24h", _agg.get("capacity_hours_24h"), "h/day"),
+        ("fleet_cpu_cores_total", _agg.get("cpu_cores_total"), "count"),
+        ("fleet_cpu_pct_weighted", _agg.get("cpu_pct_weighted"), "%"),
+        ("fleet_ram_pct_weighted", _agg.get("ram_pct_weighted"), "%"),
+        ("fleet_disk_avail_gb", round((_agg.get("disk_avail") or 0) / 1e9, 2)
+         if _agg.get("disk_avail") is not None else None, "GB"),
+        ("fleet_busy_hosts", _agg.get("busy_hosts"), "count"),
+        ("fleet_idle_registrations", _agg.get("idle_registrations"), "count"),
     ]
     out = {"ts": int(now), "kpi_count": len(vals),
            "kpis": [{"n": i + 1, "kpi": k, "value": v, "unit": u}
                     for i, (k, v, u) in enumerate(vals)],
-           "verdict": a.get("verdict")}
+           "verdict": a.get("verdict"), "fleet": _agg}
     c.execute("INSERT OR REPLACE INTO kv VALUES('kpis',?)",
               (json.dumps(out),)); c.commit()
     return out
@@ -3679,7 +3765,7 @@ class H(BaseHTTPRequestHandler):
                                "application/json", status=429,
                                extra={"Retry-After": "60"})
                 return
-            if u.path == "/api/v1/hosts":
+            if u.path in ("/api/v1/hosts", "/api/v1/fleet"):
                 # Poll remotes (parallel, cached) BEFORE the lock so a
                 # slow/dead host never stalls other API callers.
                 refresh_remote_hosts(load_hosts()[0], block=True)
@@ -3696,6 +3782,10 @@ class H(BaseHTTPRequestHandler):
                 elif u.path == "/api/v1/hosts":
                     out = hosts_payload(
                         c, snap=snap, local_metrics=cached_local_metrics(c))
+                elif u.path == "/api/v1/fleet":
+                    out = fleet_payload(c, snap=snap,
+                                        host=(_q.get("host") or [""])[0]
+                                        or None)
                 elif u.path == "/api/v1/queue":
                     out = snap
                     if _repo:

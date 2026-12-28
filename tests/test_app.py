@@ -661,9 +661,10 @@ class TestMultiRunnerFleet(unittest.TestCase):
             # KPI + scale factors: exactly 20/60, fleet values measured.
             c.execute("DELETE FROM kv WHERE k='kpis'"); c.commit()
             k = app.kpis(c)
-            self.assertEqual(k["kpi_count"], 20)
+            self.assertEqual(k["kpi_count"], 26)
             kv = {x["kpi"]: x["value"] for x in k["kpis"]}
-            self.assertEqual(kv["fleet_online_hosts"], 2)
+            self.assertEqual(kv["fleet_active_hosts"], 3)  # local + 2 fleet
+            self.assertEqual(kv["fleet_capacity_hours_24h"], 72)
             self.assertEqual(kv["fleet_busy_hosts"], 2)
             f = app.scale_to_zero_factors(c)
             self.assertEqual(f["factor_count"], 60)
@@ -1135,3 +1136,26 @@ class TestMultiHost(unittest.TestCase):
         out = app.hosts_payload(self.c, live=live,
                                 local_metrics=_fake_metrics())
         self.assertEqual([h["name"] for h in out["hosts"]], ["geneva"])
+
+
+class FleetAggregateTest(unittest.TestCase):
+    def _payload(self):
+        def host(name, online, cores, cpu):
+            return {"name": name, "online": online,
+                    "registrations_online": 1, "registrations_busy": 0,
+                    "registrations_idle": 1,
+                    "resources": {"cpu_cores": cores, "cpu_pct": cpu,
+                                  "ram_total": 100, "ram_used": 50,
+                                  "disk_total": 100, "disk_used": 90,
+                                  "disk_avail": 10, "load": [1, 0, 0]}}
+        return {"hosts": [host("a", True, 2, 50), host("b", True, 4, 25),
+                          host("dead", False, 99, 99)],
+                "queue": [{}, {}]}
+
+    def test_capacity_scales_with_active_hosts_only(self):
+        agg = app.fleet_aggregate(self._payload())
+        self.assertEqual(agg["active_hosts"], 2)
+        self.assertEqual(agg["capacity_hours_24h"], 48)
+        self.assertEqual(agg["cpu_cores_total"], 6)
+        self.assertEqual(agg["cpu_pct_weighted"], 33.3)
+        self.assertNotIn("dead", agg["host_names"])
