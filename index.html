@@ -136,6 +136,15 @@ html[dir=ltr] .legend i{margin-left:0;margin-right:5px}
 .hjob{font-size:12.5px;line-height:1.9;background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin-top:6px;overflow-wrap:anywhere}
 .hjob a{color:var(--acc);text-decoration:none}
 @media(max-width:640px){.hosts{grid-template-columns:minmax(0,1fr)}.hrow .hl{flex-basis:72px}.hcores{margin-left:82px}}
+
+.fleet-agg{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:12px}
+.fleet-agg .card{padding:12px 14px;border-top:3px solid var(--acc)}
+.fleet-agg .fv2{font-size:22px;font-weight:800;direction:ltr;text-align:start;font-variant-numeric:tabular-nums}
+.fleet-agg h3{padding:0;min-height:0;font-size:11.5px}
+.fleet-tools{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center}
+.fleet-tools input,.fleet-tools select{min-height:38px;border:1px solid var(--line);border-radius:10px;
+ background:var(--card);color:var(--txt);padding:6px 12px;font-family:inherit;font-size:13px}
+.host-card details{margin-top:8px}.host-card summary{cursor:pointer;color:var(--mut);font-size:12.5px;min-height:32px}
 </style>
 
 <style id="mobile-upgrade">
@@ -271,6 +280,18 @@ canvas{border-radius:12px}
 </header>
 
 <h2 id="sec-hosts">{{k321}}</h2>
+<div class="fleet-agg" id="fleetAgg"></div>
+<div class="fleet-tools">
+  <input type="search" id="hostSearch" placeholder="Search hosts…" aria-label="Search hosts">
+  <select id="hostFilter" aria-label="Filter hosts">
+    <option value="all">All active</option><option value="busy">Busy</option>
+    <option value="idle">Idle</option><option value="local">Local</option></select>
+  <select id="hostSort" aria-label="Sort hosts">
+    <option value="name">Sort: name</option><option value="cpu">Sort: CPU</option>
+    <option value="ram">Sort: RAM</option><option value="disk">Sort: disk</option>
+    <option value="queue">Sort: queue</option></select>
+  <span class="mut" id="hostCount" style="font-size:12.5px"></span>
+</div>
 <div class="hosts" id="hosts">…</div>
 <div class="grid2">
   <div class="card"><h3>{{k337}}</h3><canvas id="corrChart" height="170"></canvas>
@@ -705,6 +726,28 @@ function renderHosts(d){
       registrations:[],current_jobs:[],queue_eligible:[]}]}
   // Active-only is enforced server-side (registry/API prune gone
   // hosts); the UI renders exactly what the API returns, no hiding.
+  const agg=(d.hosts&&d.hosts.aggregate)||null;
+  const fa=$('fleetAgg');
+  if(fa&&agg){
+    const cell=(t,v,u)=>`<div class="card"><h3>${t}</h3><div class="fv2">${v==null?'–':esc(v)} <small class="mut">${u}</small></div></div>`;
+    fa.innerHTML=
+      cell('Active hosts',faNum(agg.active_hosts),'')+
+      cell('Capacity',faNum(agg.capacity_hours_24h),'h/day')+
+      cell('CPU cores',faNum(agg.cpu_cores_total),'· '+faNum(agg.cpu_pct_weighted)+'%')+
+      cell('RAM',fmtB(agg.ram_total),'· '+faNum(agg.ram_pct_weighted)+'%')+
+      cell('Disk free',fmtB(agg.disk_avail),'· '+faNum(agg.disk_pct_weighted)+'% used')+
+      cell('Queue',faNum(agg.queue_depth),'· '+faNum(agg.idle_registrations)+' idle slots');
+  }
+  const q=(($('hostSearch')||{}).value||'').toLowerCase();
+  const flt=($('hostFilter')||{}).value||'all';
+  const srt=($('hostSort')||{}).value||'name';
+  const allHosts=hosts;
+  hosts=hosts.filter(h=>(!q||(h.name+' '+(h.label||'')+' '+(h.city||'')+' '+(h.provider||'')).toLowerCase().includes(q))&&
+    (flt==='all'||(flt==='busy'&&h.registrations_busy>0)||(flt==='idle'&&!h.registrations_busy)||(flt==='local'&&h.local)));
+  const key=h=>srt==='cpu'?(h.resources||{}).cpu_pct??-1:srt==='ram'?(h.resources||{}).ram_pct??-1:
+    srt==='disk'?(h.resources||{}).disk_pct??-1:srt==='queue'?(h.queue_eligible||[]).length:0;
+  hosts=[...hosts].sort((a,b)=>srt==='name'?(a.label||a.name).localeCompare(b.label||b.name):key(b)-key(a));
+  const hc=$('hostCount');if(hc)hc.textContent=faNum(hosts.length)+' / '+faNum(allHosts.length);
   el.innerHTML=hosts.map(h=>{
     const r=h.resources;
     const dot=h.state==='busy'?'🟠':h.online?'🟢':'🔴';
@@ -738,7 +781,7 @@ function renderHosts(d){
       `<span>${h.local?`<span class="pill ok">${tr('k313')}</span> `:''}<span class="mut">${stateTxt}</span></span></div>`+
       `<div class="hnote">${tr('k314')}${faNum(h.registrations_online||0)}${tr('k315')}${faNum(h.registrations_busy||0)}${tr('k316')}${faNum(h.registrations_idle||0)}`+
       (h.stale?`${tr('k322')}${h.age_s!=null?faNum(h.age_s)+tr('k209'):''}`:'')+
-      (h.error&&r?` · ${tr('k323')} (${esc(h.error)})`:'')+`</div>`+body+`</div>`}).join('');renderCorrelation(d,hosts);renderHorizon(d,hosts)}
+      (h.error&&r?` · ${tr('k323')} (${esc(h.error)})`:'')+`</div>`+body+`</div>`}).join('');renderCorrelation(d,allHosts);renderHorizon(d,allHosts)}
 
 const HOST_COLORS=['#38bdf8','#fbbf24','#34d399','#f472b6','#a78bfa','#fb923c'];
 function pearson(a,b){const n=Math.min(a.length,b.length);if(n<3)return null;
@@ -1181,6 +1224,8 @@ document.querySelectorAll('.card').forEach(cardEl=>{
   $('factorSearch').oninput=drawFactors;
   drawFactors();
 }catch(e){$('kpiGrid').innerHTML='<div class="card">KPI unavailable</div>'}})();
+['hostSearch','hostFilter','hostSort'].forEach(id=>{
+  const n=$(id);if(n)n.addEventListener('input',()=>{if(lastData)renderHosts(lastData)})});
 $('printBtn').onclick=()=>print();
 $('helpBtn').onclick=()=>{const h=$('helpBox');h.style.display=h.style.display==='block'?'none':'block'};
 addEventListener('keydown',e=>{
