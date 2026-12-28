@@ -663,7 +663,8 @@ class TestMultiRunnerFleet(unittest.TestCase):
             k = app.kpis(c)
             self.assertEqual(k["kpi_count"], 26)
             kv = {x["kpi"]: x["value"] for x in k["kpis"]}
-            self.assertEqual(kv["fleet_active_hosts"], 2)
+            self.assertEqual(kv["fleet_active_hosts"], 3)  # local + 2 fleet
+            self.assertEqual(kv["fleet_capacity_hours_24h"], 72)
             self.assertEqual(kv["fleet_busy_hosts"], 2)
             f = app.scale_to_zero_factors(c)
             self.assertEqual(f["factor_count"], 60)
