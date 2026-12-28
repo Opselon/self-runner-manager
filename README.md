@@ -92,7 +92,11 @@ Numbers are only useful if they are true, so v2 fixes the quiet lies:
 
 ## Wave 4
 
-Runner **fleet view** (every runner in the checked repos), **runner update
+Runner **fleet view** (every runner in the checked repos, grouped by
+host — `host-<name>` label, else the prefix before `-runner`; parallel
+capacity and queue ETAs count distinct eligible hosts, never
+registrations, and the capacity model scales with the measured online
+host count), **runner update
 check** against the latest actions/runner release, **slowest steps**
 history (observed step durations persisted), **disk-full forecast** from
 the sample trend, **duration outliers** (MAD-based), CSP header,

@@ -616,8 +616,13 @@ function renderLive(d){
     (q.length?'<br>'+q.map(x=>
     `⏳ ${esc(x.workflow)} · ${x.pr_number?prLink(x.repo||'',x.pr_number,x.title):esc(x.title||'')} · <a class="ltr" target="_blank" rel="noopener" href="${esc(x.html_url)}">run #${esc(x.run_number)}</a> <span class="ltr mut">${esc(x.branch)}</span>`+
     (x.wait_min!=null?` · ${tr('k220')}${faNum(x.wait_min)}${tr('k221')}`:'')+
-    (x.for_this_runner===true?` · <b>${tr('k222')}</b>`:x.for_this_runner===false?` · <span class="mut">${tr('k223')}</span>`:'')).join('<br>'):'')+'</div>';
-  if(L.queue_eta_min!=null&&L.state!=='idle')h+=`<div>${tr('k249')}${faNum(L.queue_eta_min)}${tr('k250')}</div>`;
+    (x.for_this_runner===true?` · <b>${tr('k222')}</b>`:x.for_fleet===true?` · <b>${tr('k320')}</b>`:x.for_this_runner===false?` · <span class="mut">${tr('k223')}</span>`:'')+
+    (x.eligible_hosts&&x.eligible_hosts.length?` · <span class="ltr mut">${tr('k317')}${esc(x.eligible_hosts.join(', '))}</span>`:'')+
+    (x.eta_start_min!=null?` · ETA ${faNum(x.eta_start_min)}${tr('k250')}`:'')).join('<br>'):'')+'</div>';
+  const others=(L.currents||[]).filter(c=>!c.for_this_runner);
+  if(others.length)h+=`<div>${tr('k318')}`+others.map(c=>`🟠 <b>${esc(c.host||c.runner_name||'')}</b> ${esc(c.workflow||'')} <span class="ltr mut">${esc(c.repo||'')}</span>`).join(' · ')+'</div>';
+  if(L.queue_eta_min!=null&&L.queue_eta_min>0)h+=`<div>${tr('k249')}${faNum(L.queue_eta_min)}${tr('k250')}</div>`;
+  else if(L.queue_eta_min==null&&q.length&&L.fleet_summary&&!L.fleet_summary.online_hosts)h+=`<div>${tr('k319')}</div>`;
   const age=L.checked_at?Math.max(0,Math.round(Date.now()/1000-L.checked_at)):null;
   h+=`<div class="q">${tr('k205')}${L.source==='github'?tr('k206'):tr('k207')}`+
     (age!=null?` · ${tr('k208')}${faNum(age)}${tr('k209')}`:'')+
@@ -1029,14 +1034,24 @@ function render(d){
   $('alerts').innerHTML=(d.health&&d.health.alerts.length)
     ? d.health.alerts.map(al=>`<span class="alert ${al.severity}">${esc(tr('alert_'+al.code).replace('{v}',al.value??''))}</span>`).join('')
     : `<span class="alert ok">${tr('k245')}</span>`;
-  $('fleet').innerHTML=(d.live.fleet||[]).map(r=>
-    `${r.status==='online'?(r.busy?'🟠':'🟢'):'🔴'} <b style="color:var(--txt)">${esc(r.name)}</b> <span class="ltr mut">${esc(r.repo)}</span> <span class="mut">${esc((r.labels||[]).join(', '))}</span>`).join('<br>')||'–';
+  const fh=d.live.fleet_hosts&&d.live.fleet_hosts.length?d.live.fleet_hosts:
+    Object.values((d.live.fleet||[]).reduce((acc,r)=>{const h=r.host||r.name;
+      (acc[h]=acc[h]||{host:h,registrations:[],online:0,busy:0,idle:0,is_this_host:false,repos:[]});
+      acc[h].registrations.push(r);if(r.status==='online'){acc[h].online++;r.busy?acc[h].busy++:acc[h].idle++;}
+      if(r.is_this)acc[h].is_this_host=true;if(r.repo&&!acc[h].repos.includes(r.repo))acc[h].repos.push(r.repo);return acc;},{}));
+  const fs=d.live.fleet_summary;
+  $('fleet').innerHTML=((fs?`<div>${tr('k311').trim()} <b style="color:var(--txt)">${faNum(fs.online_hosts)}/${faNum(fs.hosts)}</b>${tr('k312')}<b style="color:var(--txt)">${faNum(fs.busy_hosts)}</b></div>`:'')+
+    fh.map(g=>`<div style="margin-top:6px">${g.busy?'🟠':g.online?'🟢':'🔴'} <b style="color:var(--txt)">${esc(g.host)}</b>${g.is_this_host?` <span class="pill ok">${tr('k313')}</span>`:''} <span class="mut">${tr('k314')}${faNum(g.online)}${tr('k315')}${faNum(g.busy)}${tr('k316')}${faNum(g.idle)}</span></div>`+
+    (g.registrations||[]).map(r=>`<div style="padding-inline-start:18px">${r.status==='online'?(r.busy?'🟠':'🟢'):'🔴'} <b style="color:var(--txt)">${esc(r.name)}</b> <span class="ltr mut">${esc(r.repo)}</span> <span class="mut">${esc((r.labels||[]).join(', '))}</span></div>`).join('')).join(''))||'–';
   $('alertHist').innerHTML=(a.alert_history||[]).slice(0,8).map(e=>
     `${e.state==='started'?'🟠':'✅'} <b style="color:var(--txt)">${esc(e.code)}</b> ${tr(e.state==='started'?'k279':'k280')} <span class="mut">${new Date(e.ts*1000).toLocaleString()}</span>`).join('<br>')||'–';
   $('slos').innerHTML=(a.slos||[]).map(x=>
     `${x.met?'✅':'🔴'} <b style="color:var(--txt)">${esc(x.workflow)}</b> ${faNum(x.success_pct)}%/${faNum(x.target_pct)}% · ${tr('k290')}${faNum(x.budget_left)}${tr('k291')}${faNum(x.burn_rate)}`).join('<br>')||'–';
   const cap=a.capacity||{};
-  $('capacity').innerHTML=`<b style="color:var(--txt)">${cap.recommend_second?tr('k296'):tr('k297')}</b><br>${tr('k292')}${faNum(cap.pressure_score)}${tr('k293')}${faNum(cap.queue_p95_min)}${tr('k294')}${faNum(cap.projected_queue_p95_min)}${tr('k295')}`;
+  $('capacity').innerHTML=`<b style="color:var(--txt)">${cap.second_runner_present?tr('k310'):cap.recommend_second?tr('k296'):tr('k297')}</b>`+
+    (cap.online_hosts!=null?`${tr('k311')}<b style="color:var(--txt)">${faNum(cap.online_hosts)}</b>${cap.busy_hosts!=null?tr('k312')+faNum(cap.busy_hosts):''}`:'')+
+    `<br>${tr('k292')}${faNum(cap.pressure_score)}${tr('k293')}${faNum(cap.queue_p95_min)}${tr('k294')}${faNum(cap.projected_queue_p95_min)}${tr('k295')}`+
+    (cap.projection_basis?`<br><span class="ltr mut">${esc(cap.projection_basis)}</span>`:'');
   const di=a.disk_inventory||{items:[]};
   $('diskInv').innerHTML=`<b style="color:var(--txt)">${faNum(di.disk_pct)}% · ${fmtB(di.disk_free)} free</b><br>`+
     (di.items||[]).filter(x=>x.bytes>0).slice(0,8).map(x=>

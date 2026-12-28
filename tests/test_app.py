@@ -228,7 +228,9 @@ class TestWave3(unittest.TestCase):
              {"repo": "example-org/third", "wait_min": 3}]
         app.REPOS = ["example-org/example-repo"]
         kept, stale = app.filter_queue(q, None, None)
-        self.assertEqual([x["repo"] for x in kept], ["example-org/example-repo"])
+        # Fleet-wide queue: other repos kept, only stale dropped.
+        self.assertEqual([x["repo"] for x in kept],
+                         ["example-org/example-repo", "example-org/third"])
         self.assertEqual(stale, 1)
 
     def test_queue_eta_over_expected_not_zero(self):
@@ -466,3 +468,234 @@ class TestDeriveState(unittest.TestCase):
         self.assertEqual(
             app.derive_state(fleet[0], fleet, None, "geneva-runner-leadgen"),
             "idle")
+
+
+def _fleet():
+    return [
+        {"name": "geneva-runner-leadgen", "repo": "o/leadgen",
+         "status": "online", "busy": True, "is_this": True,
+         "labels": ["self-hosted", "linux", "geneva"]},
+        {"name": "geneva-runner-leadgen-light", "repo": "o/leadgen",
+         "status": "online", "busy": False, "is_this": False,
+         "labels": ["self-hosted", "linux", "geneva", "light"]},
+        {"name": "geneva-runner-nse", "repo": "o/nse",
+         "status": "online", "busy": False, "is_this": False,
+         "labels": ["self-hosted", "linux", "geneva"]},
+        {"name": "hetzner-runner-leadgen", "repo": "o/leadgen",
+         "status": "online", "busy": True, "is_this": False,
+         "labels": ["self-hosted", "linux", "hetzner-de"]},
+        {"name": "hetzner-runner-nse", "repo": "o/nse",
+         "status": "online", "busy": False, "is_this": False,
+         "labels": ["self-hosted", "linux", "hetzner-de"]},
+    ]
+
+
+class TestMultiRunnerFleet(unittest.TestCase):
+    def test_host_derivation(self):
+        self.assertEqual(app.host_of("geneva-runner-leadgen"), "geneva")
+        self.assertEqual(app.host_of("hetzner-runner-nse"), "hetzner")
+        self.assertEqual(app.host_of("geneva-runner-leadgen-light"), "geneva")
+        self.assertEqual(app.host_of("anything", ["host-Frankfurt-1"]),
+                         "frankfurt-1")
+        self.assertEqual(app.host_of("solo-box"), "solo-box")
+        self.assertEqual(app.host_of(""), "")
+
+    def test_fleet_hosts_grouping(self):
+        hosts = app.fleet_hosts(_fleet(), "geneva-runner-leadgen")
+        self.assertEqual([h["host"] for h in hosts], ["geneva", "hetzner"])
+        g, h = hosts
+        self.assertTrue(g["is_this_host"]); self.assertFalse(h["is_this_host"])
+        self.assertEqual((g["online"], g["busy"], g["idle"]), (3, 1, 2))
+        self.assertEqual(g["repos"], ["o/leadgen", "o/nse"])
+        self.assertIn("light", g["labels"])
+        self.assertEqual(g["state"], "busy")
+        summ = app.fleet_summary(_fleet(), "geneva-runner-leadgen")
+        self.assertEqual((summ["online_hosts"], summ["busy_hosts"],
+                          summ["idle_hosts"]), (2, 2, 0))
+        self.assertEqual(summ["registrations"], 5)
+
+    def test_sibling_light_same_host_hetzner_not(self):
+        sibs = app.sibling_runner_names("geneva-runner-leadgen", _fleet())
+        self.assertIn("geneva-runner-leadgen-light", sibs)
+        self.assertIn("geneva-runner-nse", sibs)
+        self.assertNotIn("hetzner-runner-leadgen", sibs)
+        # Local idle but hetzner busy: local state idle, fleet busy.
+        fleet = [dict(r, busy=(r["name"].startswith("hetzner")))
+                 for r in _fleet()]
+        self.assertEqual(app.derive_state(
+            fleet[0], fleet, None, "geneva-runner-leadgen"), "idle")
+        self.assertEqual(app.derive_fleet_state(fleet), "busy")
+
+    def test_eligible_hosts_distinct_not_registrations(self):
+        # geneva has 2 leadgen registrations but is ONE parallel slot.
+        hosts = app.eligible_hosts(_fleet(), "o/leadgen",
+                                   ["self-hosted", "linux"])
+        self.assertEqual(hosts, ["geneva", "hetzner"])
+        # Label-restricted: hetzner-de only lands on hetzner.
+        self.assertEqual(app.eligible_hosts(
+            _fleet(), "o/leadgen", ["self-hosted", "hetzner-de"]),
+            ["hetzner"])
+        # Repo-restricted + offline excluded + unknown labels.
+        fleet = _fleet()
+        fleet[3] = dict(fleet[3], status="offline")
+        self.assertEqual(app.eligible_hosts(
+            fleet, "o/leadgen", ["self-hosted", "hetzner-de"]), [])
+        self.assertIsNone(app.eligible_hosts(_fleet(), "o/leadgen", None))
+
+    def test_annotate_eligibility_keeps_for_this_runner(self):
+        item = {"repo": "o/leadgen",
+                "job_labels": ["self-hosted", "hetzner-de"]}
+        app.annotate_eligibility(item, _fleet(), "geneva-runner-leadgen")
+        self.assertFalse(item["for_this_runner"])  # not Geneva
+        self.assertTrue(item["for_fleet"])
+        self.assertEqual(item["eligible_hosts"], ["hetzner"])
+
+    def _live(self, fleet, n_queued):
+        queued = []
+        for i in range(n_queued):
+            q = {"repo": "o/leadgen",
+                 "job_labels": ["self-hosted", "linux"]}
+            app.annotate_eligibility(q, fleet, "geneva-runner-leadgen")
+            queued.append(q)
+        return {"state": "busy", "fleet": fleet, "queued": queued,
+                "runner_name": "geneva-runner-leadgen"}
+
+    def test_eta_two_hosts_beats_one(self):
+        a = {"median_min": 10, "insights": {"eta": {"remaining_min": 10}}}
+        two = self._live(_fleet(), 2)  # both hosts busy, 2 queued
+        eta2 = app.queue_eta_min(two, a)
+        self.assertEqual([q["eta_start_min"] for q in two["queued"]],
+                         [10.0, 10.0])  # parallel, not serial 10/20
+        self.assertEqual(eta2, 20.0)
+        one_fleet = _fleet()[:3]  # geneva registrations only
+        one = self._live(one_fleet, 2)
+        eta1 = app.queue_eta_min(one, a)
+        self.assertEqual([q["eta_start_min"] for q in one["queued"]],
+                         [10.0, 20.0])
+        self.assertEqual(eta1, 30.0)
+        self.assertLess(eta2, eta1)
+
+    def test_eta_no_eligible_host_is_none_not_zero(self):
+        fleet = [dict(r, status="offline") for r in _fleet()]
+        live = self._live(fleet, 1)
+        a = {"median_min": 10, "insights": {"eta": {"remaining_min": 5}}}
+        self.assertIsNone(app.queue_eta_min(live, a))
+
+    def test_eta_label_restricted_pool(self):
+        # Idle geneva cannot take a hetzner-de job: ETA waits on hetzner.
+        fleet = _fleet()
+        fleet[0] = dict(fleet[0], busy=False)
+        q = {"repo": "o/leadgen",
+             "job_labels": ["self-hosted", "hetzner-de"]}
+        app.annotate_eligibility(q, fleet, "geneva-runner-leadgen")
+        live = {"state": "idle", "fleet": fleet, "queued": [q],
+                "runner_name": "geneva-runner-leadgen"}
+        a = {"median_min": 10, "insights": {"eta": {"remaining_min": 7}}}
+        app.queue_eta_min(live, a)
+        self.assertEqual(q["eta_start_min"], 7.0)
+        self.assertEqual(q["eta_host"], "hetzner")
+
+    def test_capacity_second_present_flips_recommendation(self):
+        r = app.capacity_model(90, 60, 1000, online_hosts=2, busy_hosts=2)
+        self.assertTrue(r["second_runner_present"])
+        self.assertFalse(r["recommend_second"])
+        self.assertEqual(r["online_hosts"], 2)
+        self.assertEqual(r["projected_hosts"], 3)
+        self.assertIn("2->3", r["projection_basis"])
+        self.assertIn("measured", r["projection_basis"])
+        # 2->3 factor is gentler than the old fixed 0.35x.
+        self.assertGreater(r["projected_queue_p95_min"], 60 * 0.35)
+        r1 = app.capacity_model(90, 60, 1000, online_hosts=1, busy_hosts=1)
+        self.assertFalse(r1["second_runner_present"])
+        self.assertTrue(r1["recommend_second"])
+        self.assertAlmostEqual(r1["projected_queue_p95_min"], 21.2, places=1)
+
+    def test_persisted_snapshot_drives_queue_kpi_factors(self):
+        import tempfile, time as _t
+        old = app.DB
+        app.DB = tempfile.mktemp(suffix=".db"); app._db_ready = False
+        try:
+            c = app.db()
+            live = {"source": "github", "fleet": _fleet(),
+                    "runner_name": "geneva-runner-leadgen"}
+            live["fleet_summary"] = app.fleet_summary(
+                live["fleet"], live["runner_name"])
+            live["fleet_hosts"] = app.fleet_hosts(
+                live["fleet"], live["runner_name"])
+            self.assertIsNotNone(app.persist_fleet_snapshot(c, live))
+            # Local/empty reads never overwrite the measurement.
+            self.assertIsNone(app.persist_fleet_snapshot(
+                c, {"source": "local", "fleet": []}))
+            snap = app.load_fleet_snapshot(c)
+            self.assertEqual(snap["summary"]["online_hosts"], 2)
+            # Queue ETA from snapshot: hetzner-de job, hetzner busy
+            # running (eta_finish 0.5 floor) then queued starts there.
+            now = int(_t.time())
+            c.execute("INSERT INTO queue_items VALUES(?,?,?,?,?,?,?,?,?,"
+                      "?,?,?,?,?,?,?,?)",
+                      ("j1", "o/leadgen", "CI", "build", "7", 3, None,
+                       "main", "in_progress", None,
+                       '["self-hosted","hetzner-de"]',
+                       "hetzner-runner-leadgen", now - 600, now - 600,
+                       None, now, ""))
+            c.execute("INSERT INTO queue_items VALUES(?,?,?,?,?,?,?,?,?,"
+                      "?,?,?,?,?,?,?,?)",
+                      ("j2", "o/leadgen", "CI", "build", "8", 4, None,
+                       "main", "queued", None,
+                       '["self-hosted","hetzner-de"]', "",
+                       now - 60, None, None, now, ""))
+            c.execute("INSERT INTO queue_items VALUES(?,?,?,?,?,?,?,?,?,"
+                      "?,?,?,?,?,?,?,?)",
+                      ("j3", "o/leadgen", "CI", "build", "9", 5, None,
+                       "main", "queued", None,
+                       '["self-hosted","no-such-label"]', "",
+                       now - 30, None, None, now, ""))
+            c.commit()
+            qs = app.queue_snapshot(c)
+            self.assertEqual(qs["fleet"]["online_hosts"], 2)
+            by_id = {r["job_id"]: r for r in qs["queued"]}
+            self.assertEqual(by_id["j2"]["eligible_hosts"], ["hetzner"])
+            self.assertIsNotNone(by_id["j2"]["eta_start_min"])
+            self.assertGreater(by_id["j2"]["eta_start_min"], 0)
+            self.assertIsNone(by_id["j3"]["eta_start_min"])  # no host
+            # KPI + scale factors: exactly 20/60, fleet values measured.
+            c.execute("DELETE FROM kv WHERE k='kpis'"); c.commit()
+            k = app.kpis(c)
+            self.assertEqual(k["kpi_count"], 20)
+            kv = {x["kpi"]: x["value"] for x in k["kpis"]}
+            self.assertEqual(kv["fleet_online_hosts"], 2)
+            self.assertEqual(kv["fleet_busy_hosts"], 2)
+            f = app.scale_to_zero_factors(c)
+            self.assertEqual(f["factor_count"], 60)
+            fv = {x["factor"]: x["value"] for x in f["factors"]}
+            self.assertEqual(fv["fleet_online_hosts"], 2)
+            self.assertEqual(fv["fleet_busy_hosts"], 2)
+            c.close()
+        finally:
+            app.DB = old; app._db_ready = False
+
+    def test_reconcile_no_misattribution(self):
+        import tempfile
+        old = app.DB
+        app.DB = tempfile.mktemp(suffix=".db"); app._db_ready = False
+        try:
+            c = app.db()
+            live = {"source": "github",
+                    "runner": {"name": "geneva-runner-leadgen"},
+                    "current": {"run_id": 1, "repo": "o/leadgen",
+                                "workflow": "CI", "job_name": "build",
+                                "runner_name": "hetzner-runner-leadgen"},
+                    "currents": [{"run_id": 1, "repo": "o/leadgen",
+                                  "workflow": "CI", "job_name": "build",
+                                  "runner_name": "hetzner-runner-leadgen"}],
+                    "queued": [{"run_id": 2, "repo": "o/nse",
+                                "workflow": "CI", "wait_min": 3,
+                                "job_labels": ["self-hosted"]}]}
+            app.reconcile_queue(c, live)
+            rows = {r[0]: r[1] for r in c.execute(
+                "SELECT run_id, runner_name FROM queue_items")}
+            self.assertEqual(rows["1"], "hetzner-runner-leadgen")
+            self.assertEqual(rows["2"], "")  # queued: no runner yet
+            c.close()
+        finally:
+            app.DB = old; app._db_ready = False

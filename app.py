@@ -1011,6 +1011,187 @@ def labels_match(job_labels, runner_labels):
            {str(x).lower() for x in runner_labels}
 
 
+def host_of(name, labels=None):
+    """Physical host behind a runner registration, derived generically:
+    a `host-<name>` label wins, else the prefix before `-runner`
+    (geneva-runner-* / hetzner-runner-*), else the full name. One host
+    may carry several registrations (per repo / lane); parallel
+    capacity counts hosts, never registrations."""
+    for lb in labels or []:
+        lb = str(lb)
+        if lb.lower().startswith("host-") and len(lb) > 5:
+            return lb[5:].lower()
+    name = str(name or "")
+    if "-runner" in name and name.split("-runner", 1)[0]:
+        return name.split("-runner", 1)[0].lower()
+    return name.lower()
+
+
+def _reg_host(reg):
+    return reg.get("host") or host_of(reg.get("name"), reg.get("labels"))
+
+
+def fleet_hosts(fleet, effective=None):
+    """Registrations grouped by host: repos/labels union, online/busy/
+    idle registration counts, host state, is_this_host."""
+    eff_host = None
+    for r in fleet or []:
+        if effective and r.get("name") == effective:
+            eff_host = _reg_host(r)
+    if eff_host is None and effective:
+        eff_host = host_of(effective)
+    groups = {}
+    for r in fleet or []:
+        host = _reg_host(r)
+        g = groups.setdefault(host, {
+            "host": host, "registrations": [], "repos": set(),
+            "labels": set(), "online": 0, "busy": 0, "idle": 0,
+            "is_this_host": bool(r.get("is_this")) or host == eff_host})
+        g["registrations"].append(r)
+        if r.get("repo"):
+            g["repos"].add(r["repo"])
+        g["labels"].update(str(x) for x in r.get("labels") or [])
+        if r.get("status") == "online":
+            g["online"] += 1
+            g["busy" if r.get("busy") else "idle"] += 1
+        g["is_this_host"] = g["is_this_host"] or bool(r.get("is_this"))
+    out = []
+    for g in groups.values():
+        g["repos"] = sorted(g["repos"])
+        g["labels"] = sorted(g["labels"])
+        g["registration_names"] = sorted(
+            r.get("name") or "" for r in g["registrations"])
+        g["state"] = ("busy" if g["busy"] else
+                      "idle" if g["online"] else "offline")
+        out.append(g)
+    return sorted(out, key=lambda g: (not g["is_this_host"], g["host"]))
+
+
+def fleet_summary(fleet, effective=None):
+    """Measured fleet size in hosts (the scaling unit), plus raw
+    registration counts for context."""
+    hosts = fleet_hosts(fleet, effective)
+    online = [g for g in hosts if g["online"]]
+    busy = [g for g in online if g["busy"]]
+    return {"hosts": len(hosts), "online_hosts": len(online),
+            "busy_hosts": len(busy),
+            "idle_hosts": len(online) - len(busy),
+            "host_names": [g["host"] for g in hosts],
+            "online_host_names": [g["host"] for g in online],
+            "busy_host_names": [g["host"] for g in busy],
+            "registrations": len(fleet or []),
+            "online_registrations": sum(g["online"] for g in hosts),
+            "busy_registrations": sum(g["busy"] for g in hosts)}
+
+
+def eligible_hosts(fleet, repo, job_labels):
+    """Distinct online hosts that can take a job: a registration in the
+    job's repo whose labels are a superset of the job's labels.
+    None when job labels are unknown (eligibility unknowable)."""
+    if job_labels is None:
+        return None
+    hosts = []
+    for r in fleet or []:
+        if r.get("status") != "online":
+            continue
+        if repo and r.get("repo") != repo:
+            continue
+        if labels_match(job_labels, r.get("labels")):
+            h = _reg_host(r)
+            if h not in hosts:
+                hosts.append(h)
+    return sorted(hosts)
+
+
+def annotate_eligibility(item, fleet, effective=None):
+    """Fleet eligibility fields on a queued run, keeping for_this_runner
+    meaning THIS host only (back-compat). job_labels may be one label
+    list, or queued_job_labels a list of per-job label lists."""
+    label_sets = item.get("queued_job_labels")
+    if label_sets is None:
+        label_sets = [item["job_labels"]] if item.get("job_labels") is not None else None
+    if label_sets is None:
+        item.update(eligible_hosts=None, eligible_host_count=None,
+                    for_fleet=None)
+        return item
+    hosts = set()
+    for labels in label_sets:
+        hosts.update(eligible_hosts(fleet, item.get("repo"), labels) or [])
+    this_host = None
+    for r in fleet or []:
+        if effective and r.get("name") == effective:
+            this_host = _reg_host(r)
+    if this_host is None and effective:
+        this_host = host_of(effective)
+    item["eligible_hosts"] = sorted(hosts)
+    item["eligible_host_count"] = len(hosts)
+    item["for_fleet"] = bool(hosts)
+    item["for_this_runner"] = bool(this_host and this_host in hosts)
+    return item
+
+
+def schedule_etas(items, fleet, duration_of, host_available=None):
+    """List-scheduling ETA per queued item across its eligible hosts:
+    each item starts when its earliest eligible host frees, then
+    occupies that host for its expected duration. Items with no
+    eligible online host get eta_start_min=None (never a fake 0).
+    Returns the host availability map after scheduling."""
+    avail = dict(host_available or {})
+    for g in fleet_hosts(fleet):
+        if g["online"]:
+            avail.setdefault(g["host"], 0.0)
+    for it in items:
+        hosts = it.get("eligible_hosts")
+        if hosts is None:
+            hosts = eligible_hosts(fleet, it.get("repo"),
+                                   it.get("job_labels")
+                                   if it.get("job_labels") is not None
+                                   else it.get("labels"))
+            it["eligible_hosts"] = hosts
+            it["eligible_host_count"] = len(hosts) if hosts is not None else None
+            it["for_fleet"] = bool(hosts) if hosts is not None else None
+        dur = duration_of(it) or 0
+        if not hosts:
+            it["eta_start_min"] = None
+            it["eta_finish_min"] = None
+            continue
+        host = min(hosts, key=lambda h: avail.get(h, 0.0))
+        start = avail.get(host, 0.0)
+        it["eta_start_min"] = round(start, 1)
+        it["eta_finish_min"] = round(start + dur, 1)
+        it["eta_host"] = host
+        avail[host] = start + dur
+    return avail
+
+
+def persist_fleet_snapshot(c, live):
+    """Persist the latest measured fleet (summary + registrations) so
+    queue/KPI/scale endpoints scale with it between GitHub reads.
+    Only a real GitHub read overwrites; empty/local never does."""
+    fleet = (live or {}).get("fleet") or []
+    if (live or {}).get("source") != "github" or not fleet:
+        return None
+    snap = {"ts": int(time.time()),
+            "summary": live.get("fleet_summary")
+                       or fleet_summary(fleet, live.get("runner_name")),
+            "fleet": fleet,
+            "hosts": live.get("fleet_hosts")
+                     or fleet_hosts(fleet, live.get("runner_name"))}
+    c.execute("INSERT OR REPLACE INTO kv VALUES('fleet_snapshot',?)",
+              (json.dumps(snap),))
+    c.commit()
+    return snap
+
+
+def load_fleet_snapshot(c):
+    try:
+        row = c.execute(
+            "SELECT v FROM kv WHERE k='fleet_snapshot'").fetchone()
+        return json.loads(row[0]) if row else None
+    except Exception:
+        return None
+
+
 def _step_seconds(st):
     try:
         fmt = "%Y-%m-%dT%H:%M:%SZ"
@@ -1040,21 +1221,20 @@ def _run_item(run, repo, now):
             "started_at": run.get("run_started_at") or created,
             "created_at": created, "wait_min": wait_min,
             "pr_number": prs[0]["number"] if prs else None,
-            "for_this_runner": None, "job_labels": None}
+            "for_this_runner": None, "job_labels": None,
+            "for_fleet": None, "eligible_hosts": None,
+            "eligible_host_count": None, "runner_name": None,
+            "host": None}
 
 
 def filter_queue(queued, me, running):
-    """Drop stale (>24h) queued runs and queues of unrelated repos.
-    Returns (kept, stale_count)."""
-    keep_repos = set(REPOS)
-    if running and running.get("repository"):
-        keep_repos.add(running["repository"])
+    """Drop stale (>24h) queued runs only. Repo filtering is gone: the
+    fleet may serve any checked repo, and per-item eligibility fields
+    say where a job can land. Returns (kept, stale_count)."""
     kept, stale = [], 0
     for q in queued:
         if (q.get("wait_min") or 0) > 1440:
             stale += 1
-            continue
-        if me is None and q.get("repo") not in keep_repos:
             continue
         kept.append(q)
     return kept, stale
@@ -1127,18 +1307,44 @@ def duration_outliers(rows, limit=5):
 
 
 def queue_eta_min(live, a):
-    """Minutes until a newly queued job for this runner would start:
-    remaining time of the current job + median time of jobs already
-    queued for this runner ahead of it. Estimate, labelled as such."""
-    queued_here = [q for q in live.get("queued", []) if q.get("for_this_runner")]
-    if live.get("state") == "idle":
-        return 0.0
+    """Minutes until a newly queued job would start. With a measured
+    fleet this is list-scheduling across eligible hosts (per repo/label
+    pool): existing queued jobs occupy their earliest eligible host,
+    the new job starts at the earliest host to free. No eligible
+    online host -> None, never a fake 0. Without fleet data (local
+    source) the old single-host estimate is kept, labelled by source.
+    Estimate, labelled as such. Also annotates queued eta_start_min."""
+    queued = live.get("queued", []) or []
+    median = a.get("median_min") or 0
+    fleet = live.get("fleet") or []
+    if not fleet:
+        queued_here = [q for q in queued if q.get("for_this_runner")]
+        if live.get("state") == "idle":
+            return 0.0
+        eta = (a.get("insights") or {}).get("eta") or {}
+        remaining = eta.get("remaining_min")
+        if not remaining:
+            p95_left = (eta.get("p95_min") or 0) - (eta.get("elapsed_min") or 0)
+            remaining = p95_left if p95_left > 0 else median / 2
+        return round(remaining + len(queued_here) * median, 1)
     eta = (a.get("insights") or {}).get("eta") or {}
     remaining = eta.get("remaining_min")
     if not remaining:
         p95_left = (eta.get("p95_min") or 0) - (eta.get("elapsed_min") or 0)
-        remaining = p95_left if p95_left > 0 else (a.get("median_min") or 0) / 2
-    return round(remaining + len(queued_here) * (a.get("median_min") or 0), 1)
+        remaining = p95_left if p95_left > 0 else median / 2
+    # Busy hosts free after their current job (local remaining where
+    # known, else half a median); idle online hosts are free now.
+    avail = {}
+    for g in fleet_hosts(fleet, live.get("runner_name")):
+        if g["online"]:
+            avail[g["host"]] = remaining if g["busy"] else 0.0
+    if not avail:
+        for q in queued:
+            q["eta_start_min"] = None
+        return None
+    fleet_queued = [q for q in queued if q.get("for_fleet")]
+    avail = schedule_etas(fleet_queued, fleet, lambda q: median, avail)
+    return round(min(avail.values()), 1) if avail else None
 
 
 def recon_diff(gh_min, local_min):
@@ -1184,7 +1390,8 @@ def record_live_sample(c, live, score):
     if now - last >= 60:
         waits = [q.get("wait_min") or 0 for q in live.get("queued") or []]
         c.execute("INSERT INTO live_samples VALUES(?,?,?,?,?,?)",
-                  (now, live.get("state"), len(live.get("queued") or []),
+                  (now, live.get("fleet_state") or live.get("state"),
+                   len(live.get("queued") or []),
                    live.get("queue_for_runner"),
                    max(waits) if waits else 0, score))
         c.execute("DELETE FROM live_samples WHERE ts < ?",
@@ -1238,18 +1445,38 @@ def workflow_slos(rows, now=None):
 
 def capacity_model(busy_pct, queue_p95_min, minutes_30d,
                    monthly_cost_usd=RUNNER_MONTHLY_COST_USD,
-                   hosted_rate=COST_PER_MIN):
-    """Wave 10: is a second runner worth it? Estimate, labelled as such.
-    Queue relief uses a rough M/M/2 intuition: waits fall to ~35%."""
+                   hosted_rate=COST_PER_MIN, online_hosts=None,
+                   busy_hosts=None):
+    """Capacity vs measured fleet size. recommend_second only fires
+    below 2 online hosts; once a second host is measured present it
+    flips off and the projection becomes an N->N+1 estimate labelled
+    with its measured N basis (wait ~ (N/(N+1))^1.5, so 1->2 ~= 0.35x
+    as before). Estimate, never billing/queue truth."""
     busy_pct = busy_pct or 0
     queue_p95_min = queue_p95_min or 0
+    measured = online_hosts is not None
+    n = max(0, int(online_hosts)) if measured else 1
     pressure = round(min(100, busy_pct * 0.6 +
                          min(60, queue_p95_min) / 60 * 40), 1)
     hosted_equiv = round(minutes_30d * hosted_rate, 2)
+    factor = (n / (n + 1)) ** 1.5 if n >= 1 else 0.35
     return {"pressure_score": pressure,
             "busy_pct": busy_pct, "queue_p95_min": queue_p95_min,
-            "recommend_second": bool(busy_pct >= 50 or queue_p95_min >= 30),
-            "projected_queue_p95_min": round(queue_p95_min * 0.35, 1),
+            "online_hosts": n if measured else None,
+            "busy_hosts": busy_hosts,
+            "fleet_busy_pct": (round(100 * busy_hosts / n, 1)
+                               if measured and n and busy_hosts is not None
+                               else None),
+            "measured_hosts": measured,
+            "second_runner_present": bool(measured and n >= 2),
+            "recommend_second": bool(n < 2 and
+                                     (busy_pct >= 50 or queue_p95_min >= 30)),
+            "projected_hosts": n + 1,
+            "projected_queue_p95_min": round(queue_p95_min * factor, 1),
+            "projection_basis": (
+                f"estimate: {n}->{n + 1} hosts, "
+                + (f"measured online hosts={n}" if measured
+                   else "assumed single host (no fleet measurement)")),
             "hosted_equiv_30d_usd": hosted_equiv,
             "runner_monthly_cost_usd": monthly_cost_usd or None,
             "payback": (round(hosted_equiv / monthly_cost_usd, 2)
@@ -1434,7 +1661,10 @@ def workflow_medians(c):
 
 def queue_snapshot(c):
     """Precise queue from webhook state: running + queued with position,
-    wait, median-based ETA to start and to finish, grouped by PR."""
+    wait, ETA to start/finish, grouped by PR. ETAs list-schedule across
+    the eligible hosts of the latest measured fleet snapshot (persisted
+    by github_live reads); with no snapshot yet, one serial slot is
+    assumed and eta_basis says so. No eligible online host -> ETA None."""
     now = int(time.time())
     med, fallback = workflow_medians(c)
     rows = [dict(r) for r in c.execute(
@@ -1443,29 +1673,59 @@ def queue_snapshot(c):
         "ORDER BY CASE status WHEN 'in_progress' THEN 0 ELSE 1 END, queued_at")]
     running = [r for r in rows if r["status"] == "in_progress"]
     queued = [r for r in rows if r["status"] != "in_progress"]
-    # Remaining time of what is running now (median minus elapsed).
-    ahead = 0.0
-    for r in running:
-        m = med.get(r["workflow"], fallback)
-        elapsed = (now - r["started_at"]) / 60 if r["started_at"] else 0
-        r["elapsed_min"] = round(elapsed, 1)
-        r["median_min"] = m
-        r["eta_finish_min"] = round(max(0.5, m - elapsed), 1)
-        ahead = max(ahead, r["eta_finish_min"])
-    for i, r in enumerate(queued):
-        m = med.get(r["workflow"], fallback)
-        r["position"] = i + 1
-        r["wait_min"] = round((now - r["queued_at"]) / 60, 1) \
-            if r["queued_at"] else None
-        r["median_min"] = m
-        r["eta_start_min"] = round(ahead, 1)
-        r["eta_finish_min"] = round(ahead + m, 1)
-        ahead += m
     for r in rows:
         try:
             r["labels"] = json.loads(r["labels"] or "[]")
         except Exception:
             r["labels"] = []
+        r["host"] = host_of(r["runner_name"]) if r.get("runner_name") else None
+    snap = load_fleet_snapshot(c)
+    fleet = (snap or {}).get("fleet") or []
+    # Remaining time of what is running now (median minus elapsed),
+    # charged to the host actually running it.
+    avail = {}
+    for g in fleet_hosts(fleet):
+        if g["online"]:
+            avail[g["host"]] = 0.0
+    for r in running:
+        m = med.get(r["workflow"], fallback)
+        elapsed = (now - r["started_at"]) / 60 if r["started_at"] else 0
+        r["elapsed_min"] = round(elapsed, 1)
+        r["median_min"] = m
+        r["eta_start_min"] = 0.0
+        r["eta_finish_min"] = round(max(0.5, m - elapsed), 1)
+        if r["host"]:
+            avail[r["host"]] = max(avail.get(r["host"], 0.0),
+                                   r["eta_finish_min"])
+    if fleet:
+        for i, r in enumerate(queued):
+            r["position"] = i + 1
+            r["wait_min"] = round((now - r["queued_at"]) / 60, 1) \
+                if r["queued_at"] else None
+            r["median_min"] = med.get(r["workflow"], fallback)
+            r["eligible_hosts"] = eligible_hosts(fleet, r["repo"],
+                                                 r["labels"])
+            r["eligible_host_count"] = len(r["eligible_hosts"])
+            r["for_fleet"] = bool(r["eligible_hosts"])
+        schedule_etas(queued, fleet, lambda r: r["median_min"], avail)
+        basis = ("workflow median duration (local history), "
+                 "list-scheduled across eligible fleet hosts")
+    else:
+        ahead = max([r["eta_finish_min"] for r in running], default=0.0)
+        for i, r in enumerate(queued):
+            m = med.get(r["workflow"], fallback)
+            r["position"] = i + 1
+            r["wait_min"] = round((now - r["queued_at"]) / 60, 1) \
+                if r["queued_at"] else None
+            r["median_min"] = m
+            r["eligible_hosts"] = None
+            r["eligible_host_count"] = None
+            r["for_fleet"] = None
+            r["eta_start_min"] = round(ahead, 1)
+            r["eta_finish_min"] = round(ahead + m, 1)
+            ahead += m
+        basis = ("workflow median duration (local history), single "
+                 "serial slot assumed (no fleet snapshot yet)")
     prs = {}
     for r in rows:
         if r["pr_number"]:
@@ -1474,31 +1734,40 @@ def queue_snapshot(c):
                                      "pr_number": r["pr_number"],
                                      "branch": r["branch"], "jobs": 0,
                                      "running": 0, "queued": 0,
-                                     "eta_finish_min": 0})
+                                     "eta_finish_min": None})
             g["jobs"] += 1
             g["running" if r["status"] == "in_progress" else "queued"] += 1
-            g["eta_finish_min"] = max(g["eta_finish_min"],
-                                      r.get("eta_finish_min") or 0)
+            if r.get("eta_finish_min") is not None:
+                g["eta_finish_min"] = max(g["eta_finish_min"] or 0,
+                                          r["eta_finish_min"])
     last = c.execute("SELECT MAX(ts) FROM webhook_events").fetchone()[0]
     return {"ts": now, "running": running, "queued": queued,
             "queue_depth": len(queued),
-            "prs": sorted(prs.values(), key=lambda x: x["eta_finish_min"]),
+            "prs": sorted(prs.values(),
+                          key=lambda x: (x["eta_finish_min"] is None,
+                                         x["eta_finish_min"] or 0)),
             "last_webhook_age_s": (now - last) if last else None,
-            "eta_basis": "workflow median duration (local history)"}
+            "fleet": (snap or {}).get("summary"),
+            "fleet_snapshot_age_s": (now - snap["ts"]) if snap else None,
+            "eta_basis": basis}
 
 
 def reconcile_queue(c, live):
     """Seed/repair webhook queue state from a GitHub-API live read, so
     jobs that started before the webhook existed are not invisible.
-    Webhook rows for the same run are kept (they are fresher)."""
+    Webhook rows for the same job are kept (they are fresher). Runner
+    attribution comes from the job itself: queued jobs have no runner
+    yet (never stamped with the local runner), currents carry the
+    host that is actually running them."""
     if live.get("source") != "github":
         return 0
     now = int(time.time())
     seen_runs = set()
     items = []
-    cur = live.get("current")
-    if cur and cur.get("run_id"):
-        items.append((cur, "in_progress"))
+    for cur in live.get("currents") or ([live["current"]]
+                                        if live.get("current") else []):
+        if cur and cur.get("run_id"):
+            items.append((cur, "in_progress"))
     for q in live.get("queued") or []:
         if q.get("run_id"):
             items.append((q, "queued"))
@@ -1506,20 +1775,26 @@ def reconcile_queue(c, live):
     for it, status in items:
         run_id = str(it["run_id"])
         seen_runs.add(run_id)
-        if c.execute("SELECT 1 FROM queue_items WHERE run_id=? AND "
+        job_name = it.get("job_name") or it.get("name") or ""
+        job_id = f"gh-{run_id}" + (f"-{job_name}" if job_name else "")
+        if c.execute("SELECT 1 FROM queue_items WHERE job_id=? AND "
                      "status IN ('queued','waiting','in_progress')",
-                     (run_id,)).fetchone():
+                     (job_id,)).fetchone():
+            continue
+        if c.execute("SELECT 1 FROM queue_items WHERE run_id=? AND "
+                     "status IN ('queued','waiting','in_progress') AND "
+                     "job_name=?", (run_id, job_name)).fetchone():
             continue
         wait_s = int((it.get("wait_min") or 0) * 60)
         c.execute(
             "INSERT OR REPLACE INTO queue_items VALUES(?,?,?,?,?,?,?,?,?,"
             "?,?,?,?,?,?,?,?)",
-            (f"gh-{run_id}", it.get("repo") or "", it.get("workflow") or "",
-             it.get("job_name") or it.get("name") or "", run_id,
+            (job_id, it.get("repo") or "", it.get("workflow") or "",
+             job_name, run_id,
              it.get("run_number"), it.get("pr_number"),
              it.get("branch") or "", status, None,
              json.dumps(it.get("job_labels") or []),
-             (live.get("runner") or {}).get("name") or "",
+             it.get("runner_name") or "" if status == "in_progress" else "",
              now - wait_s, now if status == "in_progress" else None,
              None, now, it.get("html_url") or ""))
         n += 1
@@ -1842,25 +2117,42 @@ def backfill_steps(c, limit=3):
 
 
 def sibling_runner_names(effective, fleet):
-    """Registrations of THIS host under other repos share the name stem
-    (geneva-runner-leadgen / -leadgen-light / -nse). The host is busy if
-    any sibling registration is busy, even when the primary is idle."""
-    stem = (effective or "").rsplit("-", 1)[0] + "-"
-    return {r.get("name") for r in fleet
-            if r.get("name") and (r.get("name") == effective
-                                  or (len(stem) > 1 and r["name"].startswith(stem)))}
+    """Registrations of THIS host (same derived host: geneva-runner-
+    leadgen / -leadgen-light / -nse are one host; hetzner-runner-* is
+    another). The host is busy if any sibling registration is busy,
+    even when the primary is idle."""
+    eff_host = None
+    for r in fleet or []:
+        if effective and r.get("name") == effective:
+            eff_host = _reg_host(r)
+    if eff_host is None:
+        eff_host = host_of(effective)
+    return {r.get("name") for r in fleet or []
+            if r.get("name") and _reg_host(r) == eff_host}
 
 
 def derive_state(me, fleet, running, effective):
+    """THIS host's state (back-compat live.state)."""
     if running:
         return "busy"
     sibs = sibling_runner_names(effective, fleet)
     if any(r.get("name") in sibs and r.get("status") == "online"
-           and r.get("busy") for r in fleet):
+           and r.get("busy") for r in fleet or []):
         return "busy"
     if me is not None:
         return "offline" if me.get("status") != "online" else "idle"
     return None
+
+
+def derive_fleet_state(fleet):
+    """Whole-fleet state: busy if any online host is busy, idle if any
+    host is online, offline if registrations exist but none online."""
+    hosts = fleet_hosts(fleet)
+    if any(g["busy"] for g in hosts):
+        return "busy"
+    if any(g["online"] for g in hosts):
+        return "idle"
+    return "offline" if hosts else "unknown"
 
 
 def github_live(running, extra_repos=None):
@@ -1870,8 +2162,10 @@ def github_live(running, extra_repos=None):
     out = {"state": "busy" if running else "idle", "source": "local",
            "queued": [], "current": None, "checked_at": int(now),
            "error": None, "runner": None, "rate_limit": None,
-           "fleet": [], "runner_update": None, "gh_caches": [],
-           "queue_for_runner": None}
+           "fleet": [], "fleet_hosts": [], "fleet_summary": None,
+           "fleet_state": None, "currents": [],
+           "runner_update": None, "gh_caches": [],
+           "queue_for_runner": None, "queue_for_fleet": None}
     try:
         token = read(TOKEN_FILE).strip()
         if not token:
@@ -1917,6 +2211,9 @@ def github_live(running, extra_repos=None):
                 "name": r.get("name"), "repo": repo, "os": r.get("os"),
                 "status": r.get("status"), "busy": r.get("busy"),
                 "labels": [lb.get("name") for lb in r.get("labels", [])],
+                "host": host_of(r.get("name"),
+                                [lb.get("name")
+                                 for lb in r.get("labels", [])]),
                 "is_this": r.get("name") == effective_runner_name()}
             if r.get("name") == effective_runner_name():
                 me = r
@@ -1930,54 +2227,79 @@ def github_live(running, extra_repos=None):
             queued.append(_run_item(run, repo, now))
         for run in res.get(f"in_progress:{repo}", {}).get("workflow_runs", []):
             in_progress.append(_run_item(run, repo, now))
-    if me is not None and out.get("runner"):
-        queued = [q for q in queued if q.get("repo") == out["runner"]["repo"]]
+    # Queue truth is fleet-wide: keep every checked repo's queue (a job
+    # for another repo may land on another host); eligibility fields
+    # below say where each job can actually run.
     queued, stale = filter_queue(queued, me, running)
     out["queue_stale"] = stale
     queued.sort(key=lambda x: x["created_at"])
 
-    # Jobs API: which queued runs can actually land on THIS runner, and
-    # what step the current job is on. Bounded fan-out, cached by ETag.
+    # Jobs API: which queued runs can land where in the fleet, and
+    # what step each host's current job is on. Bounded fan-out,
+    # cached by ETag.
+    fleet_list = list(fleet.values())
+    currents = []
+
     def enrich(item, want_steps):
         try:
             data = _gh(f"/repos/{item['repo']}/actions/runs/{item['run_id']}"
                        f"/jobs?per_page=50", token)
         except Exception:
             return
+        queued_labels = []
         for job in data.get("jobs", []):
-            if want_steps and job.get("runner_name") in sibling_runner_names(
-                    effective_runner_name(), list(fleet.values())) \
-                    and job.get("status") == "in_progress":
+            if want_steps and job.get("status") == "in_progress" \
+                    and job.get("runner_name"):
                 steps = job.get("steps") or []
-                done = [s for s in steps if s.get("status") == "completed"]
-                cur = next((s for s in steps if s.get("status") == "in_progress"),
-                           None)
-                item["job_name"] = job.get("name")
-                item["job_started_at"] = job.get("started_at")
-                item["steps"] = {"done": len(done), "total": len(steps),
-                                 "current": cur.get("name") if cur else None}
-                item["steps_list"] = [{
-                    "name": st.get("name"), "status": st.get("status"),
-                    "conclusion": st.get("conclusion"),
-                    "duration_s": _step_seconds(st)} for st in steps]
-                item["for_this_runner"] = True
+                done = [x for x in steps if x.get("status") == "completed"]
+                cur = next((x for x in steps
+                            if x.get("status") == "in_progress"), None)
+                entry = {**item,
+                         "job_name": job.get("name"),
+                         "job_started_at": job.get("started_at"),
+                         "runner_name": job.get("runner_name"),
+                         "host": host_of(job.get("runner_name")),
+                         "job_labels": job.get("labels"),
+                         "steps": {"done": len(done), "total": len(steps),
+                                   "current": cur.get("name") if cur else None},
+                         "steps_list": [{
+                             "name": st.get("name"), "status": st.get("status"),
+                             "conclusion": st.get("conclusion"),
+                             "duration_s": _step_seconds(st)} for st in steps]}
+                entry["for_this_runner"] = job.get("runner_name") in \
+                    sibling_runner_names(effective_runner_name(), fleet_list)
+                entry["for_fleet"] = True
+                currents.append(entry)
+                if entry["for_this_runner"]:
+                    item.update(job_name=entry["job_name"],
+                                job_started_at=entry["job_started_at"],
+                                runner_name=entry["runner_name"],
+                                host=entry["host"],
+                                steps=entry["steps"],
+                                steps_list=entry["steps_list"],
+                                for_this_runner=True, for_fleet=True)
             if job.get("status") == "queued":
-                m = labels_match(job.get("labels"), runner_labels)
-                if m:
-                    item["for_this_runner"] = True
-                    item["job_labels"] = job.get("labels")
-                elif item["for_this_runner"] is None and m is False:
-                    item["for_this_runner"] = False
-                    item["job_labels"] = job.get("labels")
+                queued_labels.append(job.get("labels"))
+        if queued_labels:
+            item["queued_job_labels"] = queued_labels
+            item["job_labels"] = queued_labels[0]
+            annotate_eligibility(item, fleet_list,
+                                 effective_runner_name())
 
-    enrich_targets = [(q, False) for q in queued[:6]] + \
-                     [(r, True) for r in in_progress[:4]]
+    enrich_targets = [(q, False) for q in queued[:20]] + \
+                     [(r, True) for r in in_progress[:8]]
     ths = [threading.Thread(target=enrich, args=a) for a in enrich_targets]
     [t.start() for t in ths]
     [t.join(4.5) for t in ths]
+    for q in queued:
+        q.pop("queued_job_labels", None)
 
     out["queued"] = queued
     out["queue_for_runner"] = sum(1 for q in queued if q["for_this_runner"])
+    out["queue_for_fleet"] = sum(1 for q in queued if q.get("for_fleet"))
+    out["currents"] = sorted(currents,
+                             key=lambda x: (not x.get("for_this_runner"),
+                                            x.get("host") or ""))
     current = next((r for r in in_progress if r.get("for_this_runner")), None)
     if current is None and running:
         current = next((r for r in in_progress
@@ -1991,10 +2313,16 @@ def github_live(running, extra_repos=None):
                    "title": running.get("pr_title", ""),
                    "repo": running.get("repository"),
                    "pr_number": running.get("pr_number"),
-                   "for_this_runner": True, "steps": None,
+                   "runner_name": effective_runner_name(),
+                   "host": host_of(effective_runner_name()),
+                   "for_this_runner": True, "for_fleet": True,
+                   "steps": None,
                    "html_url": f"https://github.com/{running.get('repository')}"
                                f"/actions/runs/{running.get('run_id')}"}
     out["current"] = current
+    if current and not any(c.get("run_id") == current.get("run_id")
+                           for c in out["currents"]):
+        out["currents"] = [current] + out["currents"]
     if me:
         out["state"] = derive_state(me, list(fleet.values()), running,
                                     effective_runner_name()) or "idle"
@@ -2023,6 +2351,10 @@ def github_live(running, extra_repos=None):
     out["gh_caches"] = caches
     out["fleet"] = sorted(fleet.values(),
                           key=lambda r: (not r["is_this"], r["name"] or ""))
+    out["fleet_hosts"] = fleet_hosts(out["fleet"], effective_runner_name())
+    out["fleet_summary"] = fleet_summary(out["fleet"],
+                                         effective_runner_name())
+    out["fleet_state"] = derive_fleet_state(out["fleet"])
     try:
         rel = _gh("/repos/actions/runner/releases/latest", token)
         latest = (rel.get("tag_name") or "").lstrip("v")
@@ -2078,7 +2410,8 @@ def health_and_alerts(m, live, a):
         add("warning", "quota_projection",
             round(100 * m["projected_30d"] / m["quota_bytes"]), 10)
     long_q = [q for q in live.get("queued", [])
-              if q.get("for_this_runner") and (q.get("wait_min") or 0) > 10]
+              if (q.get("for_fleet") or q.get("for_this_runner"))
+              and (q.get("wait_min") or 0) > 10]
     if long_q:
         add("warning", "queue_wait",
             max(q["wait_min"] for q in long_q), 6)
@@ -2163,6 +2496,7 @@ def build_status_body(rng):
             "SELECT DISTINCT repository FROM jobs "
             "WHERE start > ? LIMIT 6", (time.time() - 14 * 86400,))]
         live = github_live(running, extra)
+        persist_fleet_snapshot(c, live)
         live["queue_eta_min"] = queue_eta_min(live, a)
         live["steps_backfilled"] = _backfill_async()
         live["queue_reconciled"] = reconcile_queue(c, live)
@@ -2197,12 +2531,15 @@ def build_status_body(rng):
         a["live_history"] = record_live_sample(c, live, score)
         a["disk_inventory"] = disk_inventory(c)
         a["versions"] = versions_info(c)
+        _fs = live.get("fleet_summary") or {}
         a["capacity"] = capacity_model(
             a["live_history"].get("busy_snapshot_pct")
             if a["live_history"].get("samples_24h", 0) >= 10
             else a.get("busy_pct_7d"),
             a["live_history"].get("queue_wait_p95_min"),
-            a["cost"]["minutes_30d"])
+            a["cost"]["minutes_30d"],
+            online_hosts=_fs.get("online_hosts") if _fs else None,
+            busy_hosts=_fs.get("busy_hosts") if _fs else None)
         body = json.dumps({
             "metrics": m, "samples": samples, "sample_bucket_s": bucket,
             "jobs": jobs, "running": running,
@@ -2396,8 +2733,12 @@ def scale_to_zero_factors(c):
     add("state", "webhook_hmac_verified", True, "bool")
     add("state", "webhook_dedupe_delivery_id", True, "bool")
     add("state", "multiple_revocable_keys", True, "bool")
-    add("state", "read_only_api", True, "bool")
-    add("state", "mcp_tools", 13, "count")
+    _fsnap = load_fleet_snapshot(c)
+    _fsum = (_fsnap or {}).get("summary") or {}
+    add("state", "fleet_busy_hosts", _fsum.get("busy_hosts"), "count",
+        "ok" if _fsnap else "info")
+    add("state", "fleet_online_hosts", _fsum.get("online_hosts"), "count",
+        "ok" if _fsnap else "info")
     add("state", "version", APP_VERSION, "version")
     add("state", "repos_configured", len(REPOS), "count")
     add("state", "runner_name", effective_runner_name(), "name")
@@ -2446,7 +2787,7 @@ def kpis(c):
         ("queue_depth", snap["queue_depth"], "count"),
         ("running_jobs", len(snap["running"]), "count"),
         ("prs_in_flight", len(snap["prs"]), "count"),
-        ("next_eta_start_min", snap["queued"][0]["eta_start_min"] if snap["queued"] else 0, "min"),
+        ("next_eta_start_min", snap["queued"][0].get("eta_start_min") if snap["queued"] else 0, "min"),
         ("oldest_wait_min", max((q["wait_min"] for q in snap["queued"]), default=0), "min"),
         ("disk_pct", inv.get("disk_pct"), "%"),
         ("disk_free_gb", round((inv.get("disk_free") or 0) / 1e9, 2), "GB"),
@@ -2454,8 +2795,8 @@ def kpis(c):
         ("workflows_tracked", len(a.get("workflows_30d") or []), "count"),
         ("failure_categories_7d", len(a.get("failure_categories_7d") or {}), "count"),
         ("slowest_step_s", (a.get("slowest_steps") or [{}])[0].get("median_s"), "s"),
-        ("scale_to_zero_factors", 60, "count"),
-        ("verdict_count", len(a.get("verdict") or []), "count"),
+        ("fleet_online_hosts", (snap.get("fleet") or {}).get("online_hosts"), "count"),
+        ("fleet_busy_hosts", (snap.get("fleet") or {}).get("busy_hosts"), "count"),
     ]
     out = {"ts": int(now), "kpi_count": len(vals),
            "kpis": [{"n": i + 1, "kpi": k, "value": v, "unit": u}
@@ -2732,6 +3073,7 @@ class H(BaseHTTPRequestHandler):
                                     ("queued" if snap["queued"] else "idle"),
                            "queue_depth": snap["queue_depth"],
                            "prs_in_flight": len(snap["prs"]),
+                           "fleet": snap.get("fleet"),
                            "last_webhook_age_s": snap["last_webhook_age_s"],
                            "24h": _a.get("24h"), "disk": _a.get("disk"),
                            "verdict": _a.get("verdict")}
@@ -2777,8 +3119,9 @@ class H(BaseHTTPRequestHandler):
                         "last_webhook_age_s": snap["last_webhook_age_s"],
                         "current": snap["running"][0] if snap["running"] else None,
                         "queue_depth": snap["queue_depth"],
-                        "next_eta_start_min": (snap["queued"][0]["eta_start_min"]
+                        "next_eta_start_min": (snap["queued"][0].get("eta_start_min")
                                                if snap["queued"] else 0),
+                        "fleet": snap.get("fleet"),
                         "prs_in_flight": len(snap["prs"]),
                         "server": {"hostname": m["hostname"],
                                    "cpu_pct": m["cpu_pct"],
@@ -2887,6 +3230,7 @@ class H(BaseHTTPRequestHandler):
                 a = analytics(c, running)
                 extra = [running.get("repository")] if running else []
                 live = github_live(running, extra)
+                persist_fleet_snapshot(c, live)
                 score, alerts = health_and_alerts(m, live, a)
                 c.close()
             body = json.dumps({
@@ -2896,6 +3240,9 @@ class H(BaseHTTPRequestHandler):
                 "cpu_pct": m["cpu_pct"], "disk_pct": m["disk_pct"],
                 "queue": len(live["queued"]),
                 "queue_for_runner": live.get("queue_for_runner"),
+                "queue_for_fleet": live.get("queue_for_fleet"),
+                "fleet_state": live.get("fleet_state"),
+                "fleet_summary": live.get("fleet_summary"),
                 "queue_eta_min": queue_eta_min(live, a),
                 "eta": a["insights"].get("eta"),
                 "totals": totals, "busy_pct_7d": a["busy_pct_7d"],
