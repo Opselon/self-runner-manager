@@ -338,3 +338,35 @@ To add a language: copy `lang/en.js`, translate every value, register it in
 ## License
 
 MIT
+
+### Fleet aggregation + adding nodes (v23)
+
+`GET /api/v1/fleet` returns `{aggregate, hosts, queue}` across
+**active hosts only** — unavailable hosts are excluded everywhere
+(API, UI, MCP), never shown with stale data. The aggregate sums
+cores/RAM/swap/disk/traffic, weights CPU/RAM/disk % by the resource
+itself, and scales capacity with host count:
+`capacity_hours_24h = active_hosts * 24` (2 hosts = 48 h/day,
+100 hosts = 2400 h/day), plus `capacity_core_hours_24h`, busy/idle
+hosts and registrations, load per core, queue depth and drain
+slots. `GET /api/v1/fleet?host=<name>` narrows to one host. KPIs
+include the same fleet totals. Default single-node installs are
+unchanged: the local host is simply a fleet of one (24 h/day).
+
+**Add a node (idempotent, no hub restart):**
+
+1. On the node: install this app and run the read-only agent:
+   `sudo python3 scripts/add-node.py agent --name node-b --port 18080`,
+   then `systemctl daemon-reload && systemctl enable --now runner-status-agent`.
+   Firewall the agent port to the hub IP only.
+2. On the hub: `python3 scripts/add-node.py register --hosts-file
+   /etc/runner-status/hosts.json --name node-b --label "Node B"
+   --metrics-url http://node-b.example.com:18080/api/v1/host-metrics
+   --key-file /etc/runner-status/node-b-api-key --city "City, Country"
+   --provider Provider --role CI` — creates the node's dedicated
+   read-only key (600, never printed); copy its value to the node's
+   key file through your secret channel.
+3. Done: the hub re-reads the registry every poll. The node appears
+   with the identical card/resources/jobs form and is included in
+   every aggregate automatically — repeat for node 3..100. If a node
+   stops answering it disappears completely until it returns.
