@@ -214,6 +214,12 @@ img,canvas,svg{max-width:100%}
 <div class="live" id="live">{{k011}}</div>
 <h2 id="sec-hosts">{{k321}}</h2>
 <div class="hosts" id="hosts">…</div>
+<div class="grid2">
+  <div class="card"><h3>{{k337}}</h3><canvas id="corrChart" height="170"></canvas>
+  <div class="legend" id="corrLegend"></div>
+  <div class="note" style="direction:inherit;text-align:start" id="corrNote"></div></div>
+  <div class="card"><h3>{{k339}}</h3><div id="horizon" class="mut" style="font-size:13px;line-height:2">…</div></div>
+</div>
 <div id="alerts"></div>
 <div class="gauges" id="gauges"></div>
 <div class="grid" id="cards"></div>
@@ -618,7 +624,14 @@ function hostJob(j){
     `<br><span class="ltr mut">${esc(j.repo||'')}${j.branch?' · '+esc(j.branch):''}</span>`+
     (j.elapsed_min!=null?` · ${tr('k330')} ${faNum(j.elapsed_min)}${tr('k221')}`:'')+
     (j.eta_finish_min!=null?` · ${tr('k331')}${faNum(j.eta_finish_min)}${tr('k221')}`:'')+steps+
-    (j.progress_pct!=null?hostBar(tr('k336'),j.progress_pct,faNum(j.progress_pct)+'%'):'')+`</div>`}
+    (j.progress_pct!=null?hostBar(tr('k336'),j.progress_pct,faNum(j.progress_pct)+'%'):'')+
+    `<details style="margin-top:4px"><summary style="cursor:pointer;color:var(--mut)">${tr('k344')}</summary><span class="ltr mut">`+
+    (j.runner_name?esc(j.runner_name)+' · ':'')+(j.host?esc(j.host)+' · ':'')+
+    (j.queued_at?tr('k345')+' '+new Date(j.queued_at*1000).toLocaleTimeString(LOCALE,{timeZone:'Asia/Tehran',hour12:false})+' · ':'')+
+    (j.started_at?tr('k346')+' '+new Date(j.started_at*1000).toLocaleTimeString(LOCALE,{timeZone:'Asia/Tehran',hour12:false})+' · ':'')+
+    (j.median_min!=null?tr('k347')+' '+faNum(j.median_min)+tr('k221')+' · ':'')+
+    (j.labels&&j.labels.length?tr('k348')+': '+esc(j.labels.join(', ')):'')+
+    `</span></details></div>`}
 function renderHosts(d){
   const el=$('hosts');if(!el)return;
   let hosts=(d.hosts&&d.hosts.hosts)||null;
@@ -659,11 +672,59 @@ function renderHosts(d){
     const q=h.queue_eligible||[];
     if(q.length)body+=`<div class="hnote">${tr('k329')}: `+q.map(x=>
       `⏳ ${esc(x.workflow||'')}${x.pr_number?' '+prLink(x.repo||'',x.pr_number,''):''} <span class="ltr mut">${esc(x.repo||'')}</span>${x.eta_start_min!=null?' · ETA '+faNum(x.eta_start_min)+tr('k221'):''}`).join('<br>')+`</div>`;
-    return `<div class="card host-card"><div class="hhead"><span>${dot} <b>${esc(h.label||h.name)}</b> <span class="ltr mut">${esc(h.name)}</span></span>`+
+    const ident=[h.flag,h.city,h.provider].filter(Boolean).join(' ');
+    return `<div class="card host-card"><div class="hhead"><span>${dot} <b>${esc(h.label||h.name)}</b> <span class="ltr mut">${esc(h.name)}</span>${ident?`<br><span class="mut" style="font-size:12.5px">${esc(ident)}</span>`:''}${h.role?`<br><span class="mut" style="font-size:12.5px">${esc(h.role)}</span>`:''}</span>`+
       `<span>${h.local?`<span class="pill ok">${tr('k313')}</span> `:''}<span class="mut">${stateTxt}</span></span></div>`+
       `<div class="hnote">${tr('k314')}${faNum(h.registrations_online||0)}${tr('k315')}${faNum(h.registrations_busy||0)}${tr('k316')}${faNum(h.registrations_idle||0)}`+
       (h.stale?`${tr('k322')}${h.age_s!=null?faNum(h.age_s)+tr('k209'):''}`:'')+
-      (h.error&&r?` · ${tr('k323')} (${esc(h.error)})`:'')+`</div>`+body+`</div>`}).join('')}
+      (h.error&&r?` · ${tr('k323')} (${esc(h.error)})`:'')+`</div>`+body+`</div>`}).join('');renderCorrelation(d,hosts);renderHorizon(d,hosts)}
+
+const HOST_COLORS=['#38bdf8','#fbbf24','#34d399','#f472b6','#a78bfa','#fb923c'];
+function pearson(a,b){const n=Math.min(a.length,b.length);if(n<3)return null;
+ const ma=a.slice(0,n).reduce((x,y)=>x+y,0)/n,mb=b.slice(0,n).reduce((x,y)=>x+y,0)/n;
+ let num=0,da=0,db=0;for(let i=0;i<n;i++){num+=(a[i]-ma)*(b[i]-mb);da+=(a[i]-ma)**2;db+=(b[i]-mb)**2}
+ return da&&db?num/Math.sqrt(da*db):null}
+function renderCorrelation(d,hosts){
+ const cv=$('corrChart');if(!cv)return;
+ const series=(d.hosts&&d.hosts.series)||{};
+ const names=hosts.map(h=>h.name).filter(n=>(series[n]||[]).length);
+ const labelOf=n=>{const h=hosts.find(x=>x.name===n);return h?((h.flag?h.flag+' ':'')+(h.label||n)):n};
+ $('corrNote').textContent=tr('k350');
+ const dpr=window.devicePixelRatio||1,W=cv.clientWidth||600,H=170;
+ cv.width=W*dpr;cv.height=H*dpr;const ctx=cv.getContext('2d');ctx.scale(dpr,dpr);
+ ctx.clearRect(0,0,W,H);
+ const all=names.flatMap(n=>series[n]);
+ if(all.length<2){ctx.fillStyle=getComputedStyle(document.documentElement).getPropertyValue('--mut');
+   ctx.font='13px Tahoma';ctx.fillText(tr('k349'),10,30);
+   $('corrLegend').innerHTML=names.map((n,i)=>`<span><i style="background:${HOST_COLORS[i%6]}"></i>${esc(labelOf(n))}</span>`).join('');return}
+ const t0=Math.min(...all.map(p=>p.ts)),t1=Math.max(...all.map(p=>p.ts),t0+300);
+ ctx.strokeStyle=getComputedStyle(document.documentElement).getPropertyValue('--line');
+ [0,25,50,75,100].forEach(v=>{const y=H-18-(H-36)*v/100;ctx.beginPath();ctx.moveTo(34,y);ctx.lineTo(W-6,y);ctx.stroke();
+   ctx.fillStyle=getComputedStyle(document.documentElement).getPropertyValue('--mut');ctx.font='10px Tahoma';ctx.fillText(v+'%',2,y+3)});
+ names.forEach((n,i)=>{ctx.strokeStyle=HOST_COLORS[i%6];ctx.lineWidth=2;ctx.beginPath();
+   let started=false;
+   series[n].forEach(p=>{if(p.cpu==null)return;const x=34+(W-40)*(p.ts-t0)/(t1-t0),y=H-18-(H-36)*Math.min(100,p.cpu)/100;
+     started?ctx.lineTo(x,y):ctx.moveTo(x,y);started=true});
+   ctx.stroke()});
+ let corr='';
+ if(names.length>=2){const byTs=n=>{const m={};series[n].forEach(p=>{if(p.cpu!=null)m[p.ts]=p.cpu});return m};
+   const m0=byTs(names[0]),m1=byTs(names[1]),ts=Object.keys(m0).filter(t=>t in m1);
+   const r=pearson(ts.map(t=>m0[t]),ts.map(t=>m1[t]));
+   if(r!=null)corr=` · ${tr('k338')} r=${faNum(r.toFixed(2))} (${ts.length})`}
+ $('corrLegend').innerHTML=names.map((n,i)=>`<span><i style="background:${HOST_COLORS[i%6]}"></i>${esc(labelOf(n))} CPU%</span>`).join('')+esc(corr);
+}
+function renderHorizon(d,hosts){
+ const el=$('horizon');if(!el)return;
+ const q=(d.hosts&&d.hosts.queue)||[];
+ const free=hosts.reduce((a,h)=>a+(h.registrations_idle||0),0);
+ const busy=hosts.reduce((a,h)=>a+(h.registrations_busy||0),0);
+ const eta=q.length?Math.max(...q.map(x=>x.eta_start_min||0)):0;
+ el.innerHTML=hosts.map(h=>`${h.flag||''} <b style="color:var(--txt)">${esc(h.label||h.name)}</b>${h.city?' · '+esc(h.city):''} — ${faNum(h.registrations_busy||0)}/${faNum(h.registrations_online||0)} ${tr('k334')}`+
+   (h.resources?` · CPU ${faNum(h.resources.cpu_pct??'–')}% · RAM ${faNum(h.resources.ram_pct??'–')}%`:'')).join('<br>')+
+  `<br>${tr('k340')}: <b style="color:var(--txt)">${faNum(q.length)}</b> · ${tr('k341')}: <b style="color:var(--txt)">${faNum(free)}</b>`+
+  (q.length?`<br>${tr('k342')} ${faNum(eta)} ${tr('k343')}`:`<br>${tr('k352')}`)+
+  `<br><span class="mut">${tr('k351')}</span>`;
+}
 function renderLive(d){
   const L=d.live||{},cur=L.current,r=d.running;
   const st=L.state||(r?'busy':'idle');
