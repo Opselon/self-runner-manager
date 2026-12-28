@@ -1,34 +1,37 @@
 {
     "hosts": [
         {
+            "active": true,
+            "city": "Geneva, Switzerland",
             "disk_paths": [
                 {
                     "label": "root",
                     "path": "/"
                 }
             ],
+            "flag": "🇨🇭",
             "label": "Geneva",
             "name": "geneva",
-            "city": "Geneva, Switzerland",
             "provider": "Infomaniak",
-            "role": "CI + Deploy",
-            "flag": "🇨🇭"
+            "role": "CI + Deploy"
         },
         {
+            "active": true,
+            "city": "Nuremberg, Germany",
             "disk_paths": [
                 {
                     "label": "root",
                     "path": "/"
                 }
             ],
+            "flag": "🇩🇪",
             "key_file": "/etc/runner-status/hetzner-api-key",
             "label": "Germany (Hetzner)",
             "metrics_url": "http://178.104.56.128:18080/api/v1/host-metrics",
             "name": "hetzner",
-            "city": "Nuremberg, Germany",
             "provider": "Hetzner",
             "role": "CI only",
-            "flag": "🇩🇪"
+            "stale_after_s": 300
         }
     ]
 }

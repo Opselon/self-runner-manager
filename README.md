@@ -166,10 +166,23 @@ every poll).
   queue_eligible}` plus top-level `queue` (each item with
   `eligible_hosts`) and `summary`. The dashboard payload
   (`/api/status`) embeds the same object as `hosts`;
-  `/api/v1/status` carries a compact `hosts` summary. Fleet hosts
-  missing from the registry still appear (resources `null`,
-  `error: "no_agent"`) so nobody is invisible. `metrics_url` and
-  `key_file` never leave the hub.
+  `/api/v1/status` carries a compact `hosts` summary. `metrics_url`
+  and `key_file` never leave the hub.
+- **Active-only (v22.3)**: only live servers exist in the registry
+  view, API and UI — gone hosts are pruned at the source, never
+  hidden in the UI. Offline GitHub registrations (dead servers
+  GitHub lists forever) are dropped from the fleet, the persisted
+  snapshot and every payload; a fleet host missing from the registry
+  appears only while a registration is online (resources `null`,
+  `error: "no_agent"`) and disappears when it goes offline. A
+  registry host whose agent stops answering and which has no online
+  registration is pruned after `stale_after_s` (per-host in
+  `hosts.json`, else `RUNNER_HOST_STALE_AFTER_S`, default 300) —
+  cache and sample history included — and reappears by itself when
+  its agent answers again. `"active": false` (or `"enabled": false`)
+  in `hosts.json` removes a retired host immediately: never polled,
+  never shown, even if a registration under its name is still
+  online. The local host is always present.
 - **Polling**: remotes are polled in parallel, 15s cache
   (`RUNNER_HOST_CACHE_S`), 3s timeout (`RUNNER_HOST_TIMEOUT_S`),
   stale-on-error with `age_s`. The dashboard path never blocks on a

@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "22.2.0"
+APP_VERSION = "22.3.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -75,6 +75,13 @@ HOST_NAME = os.environ.get("RUNNER_HOST_NAME", "")  # e.g. geneva
 HOST_LABEL = os.environ.get("RUNNER_HOST_LABEL", "")  # e.g. Geneva
 HOST_CACHE_S = float(os.environ.get("RUNNER_HOST_CACHE_S", "15"))
 HOST_TIMEOUT_S = float(os.environ.get("RUNNER_HOST_TIMEOUT_S", "3"))
+# Active-only dashboard: a registered remote host whose agent has not
+# answered within this window AND which has no online registration is
+# pruned from the registry view/API/UI (per-host `stale_after_s` in
+# hosts.json overrides). It reappears by itself when its agent answers
+# again. `"active": false` in hosts.json removes a host immediately.
+HOST_STALE_AFTER_S = float(os.environ.get("RUNNER_HOST_STALE_AFTER_S",
+                                          "300"))
 
 last_req = time.time()
 PROC_START = time.time()
@@ -1039,17 +1046,28 @@ def _reg_host(reg):
     return reg.get("host") or host_of(reg.get("name"), reg.get("labels"))
 
 
+def active_fleet(fleet):
+    """Active-only rule: offline registrations are stale remnants of
+    servers that no longer exist (GitHub keeps them listed forever).
+    They are pruned at the source — never grouped, counted, persisted
+    or shown. A host exists exactly while >=1 registration is online
+    (or, for registry hosts, while its agent answers: hosts_payload)."""
+    return [r for r in fleet or [] if r.get("status") == "online"]
+
+
 def fleet_hosts(fleet, effective=None):
-    """Registrations grouped by host: repos/labels union, online/busy/
-    idle registration counts, host state, is_this_host."""
+    """Active registrations grouped by host: repos/labels union,
+    online/busy/idle counts, host state, is_this_host. Hosts with no
+    online registration do not exist here at all."""
+    fleet = active_fleet(fleet)
     eff_host = None
-    for r in fleet or []:
+    for r in fleet:
         if effective and r.get("name") == effective:
             eff_host = _reg_host(r)
     if eff_host is None and effective:
         eff_host = host_of(effective)
     groups = {}
-    for r in fleet or []:
+    for r in fleet:
         host = _reg_host(r)
         g = groups.setdefault(host, {
             "host": host, "registrations": [], "repos": set(),
@@ -1076,18 +1094,18 @@ def fleet_hosts(fleet, effective=None):
 
 
 def fleet_summary(fleet, effective=None):
-    """Measured fleet size in hosts (the scaling unit), plus raw
-    registration counts for context."""
+    """Measured ACTIVE fleet size in hosts (the scaling unit). Offline
+    registrations/hosts are pruned, so hosts == online_hosts and
+    registrations == online_registrations by construction."""
     hosts = fleet_hosts(fleet, effective)
-    online = [g for g in hosts if g["online"]]
-    busy = [g for g in online if g["busy"]]
-    return {"hosts": len(hosts), "online_hosts": len(online),
+    busy = [g for g in hosts if g["busy"]]
+    return {"hosts": len(hosts), "online_hosts": len(hosts),
             "busy_hosts": len(busy),
-            "idle_hosts": len(online) - len(busy),
+            "idle_hosts": len(hosts) - len(busy),
             "host_names": [g["host"] for g in hosts],
-            "online_host_names": [g["host"] for g in online],
+            "online_host_names": [g["host"] for g in hosts],
             "busy_host_names": [g["host"] for g in busy],
-            "registrations": len(fleet or []),
+            "registrations": sum(g["online"] for g in hosts),
             "online_registrations": sum(g["online"] for g in hosts),
             "busy_registrations": sum(g["busy"] for g in hosts)}
 
@@ -1173,18 +1191,24 @@ def schedule_etas(items, fleet, duration_of, host_available=None):
 
 
 def persist_fleet_snapshot(c, live):
-    """Persist the latest measured fleet (summary + registrations) so
-    queue/KPI/scale endpoints scale with it between GitHub reads.
-    Only a real GitHub read overwrites; empty/local never does."""
-    fleet = (live or {}).get("fleet") or []
-    if (live or {}).get("source") != "github" or not fleet:
+    """Persist the latest measured ACTIVE fleet (summary +
+    registrations) so queue/KPI/scale endpoints scale with it between
+    GitHub reads. Only a real GitHub read overwrites; empty/local
+    never does. Offline registrations are pruned before storage, so
+    a dead server leaves no trace in the data source."""
+    raw = (live or {}).get("fleet") or []
+    fleet = active_fleet(raw)
+    # A real GitHub read that sees registrations but none online still
+    # overwrites: the previous active snapshot is exactly the stale
+    # data that must disappear. (github_live already prunes `fleet`,
+    # so all-offline arrives as fleet=[] + fleet_state="offline".)
+    if (live or {}).get("source") != "github" or \
+            not (raw or (live or {}).get("fleet_state") == "offline"):
         return None
     snap = {"ts": int(time.time()),
-            "summary": live.get("fleet_summary")
-                       or fleet_summary(fleet, live.get("runner_name")),
+            "summary": fleet_summary(fleet, live.get("runner_name")),
             "fleet": fleet,
-            "hosts": live.get("fleet_hosts")
-                     or fleet_hosts(fleet, live.get("runner_name"))}
+            "hosts": fleet_hosts(fleet, live.get("runner_name"))}
     c.execute("INSERT OR REPLACE INTO kv VALUES('fleet_snapshot',?)",
               (json.dumps(snap),))
     c.commit()
@@ -1192,10 +1216,26 @@ def persist_fleet_snapshot(c, live):
 
 
 def load_fleet_snapshot(c):
+    """Snapshot with stale registrations/hosts pruned. A pre-active-only
+    snapshot still sitting in the DB is rewritten pruned on first read,
+    so the dead hosts are removed from the data source itself, not
+    merely filtered on the way out."""
     try:
         row = c.execute(
             "SELECT v FROM kv WHERE k='fleet_snapshot'").fetchone()
-        return json.loads(row[0]) if row else None
+        if not row:
+            return None
+        snap = json.loads(row[0])
+        fleet = active_fleet(snap.get("fleet"))
+        if len(fleet) != len(snap.get("fleet") or []):
+            snap = {**snap, "fleet": fleet,
+                    "summary": fleet_summary(fleet),
+                    "hosts": fleet_hosts(fleet)}
+            c.execute(
+                "INSERT OR REPLACE INTO kv VALUES('fleet_snapshot',?)",
+                (json.dumps(snap),))
+            c.commit()
+        return snap
     except Exception:
         return None
 
@@ -1325,6 +1365,12 @@ def queue_eta_min(live, a):
     queued = live.get("queued", []) or []
     median = a.get("median_min") or 0
     fleet = live.get("fleet") or []
+    if not fleet and live.get("fleet_state") == "offline":
+        # Measured fleet, nobody online (offline registrations are
+        # pruned from `fleet`): no ETA, never a fake single-host one.
+        for q in queued:
+            q["eta_start_min"] = None
+        return None
     if not fleet:
         queued_here = [q for q in queued if q.get("for_this_runner")]
         if live.get("state") == "idle":
@@ -1835,7 +1881,15 @@ def reconcile_queue(c, live):
 # `name` must match the fleet host derivation (host-<name> label, else
 # the prefix before "-runner" in the registration name); `aliases`
 # covers any extra fleet name for the same box.
+# Active-only: `"active": false` (or `"enabled": false`) removes the
+# entry from the registry entirely — never polled, never in the API/UI.
+# A remote host whose agent stops answering and which has no online
+# registration is pruned after `stale_after_s` (default
+# RUNNER_HOST_STALE_AFTER_S=300) and reappears when the agent answers
+# again; an unregistered fleet host exists only while a registration
+# is online. The local host is always present (it is serving this).
 _host_cache = {}          # name -> {t, resources, error}
+_host_seen_since = {}     # name -> first sighting with no agent success yet
 _agent_metrics_cache = {}  # agent-side metrics() memo (10s)
 _host_refreshing = set()
 _host_lock = threading.Lock()
@@ -1868,10 +1922,20 @@ def _norm_disk_paths(raw):
     return out
 
 
+def _stale_after_s(e):
+    try:
+        v = float(e.get("stale_after_s"))
+    except (TypeError, ValueError):
+        v = HOST_STALE_AFTER_S
+    return min(max(v, 30.0), 86400.0)
+
+
 def parse_hosts_registry(raw, local_name=None):
     """Normalize registry JSON (list, or {"hosts": [...]}) into host
     dicts. Invalid/duplicate entries are dropped, never fatal; the
-    local host is guaranteed present and first."""
+    local host is guaranteed present and first. Entries marked
+    `"active": false` / `"enabled": false` are removed from the
+    registry (retired servers): not polled, not in any payload."""
     local_name = (local_name or _local_host_name()).lower()
     entries = raw.get("hosts") if isinstance(raw, dict) else raw
     hosts, seen = [], set()
@@ -1886,6 +1950,9 @@ def parse_hosts_registry(raw, local_name=None):
             continue
         seen.add(name)
         is_local = bool(e.get("local")) or name == local_name
+        if not is_local and (e.get("active") is False
+                             or e.get("enabled") is False):
+            continue  # retired: gone from registry/API/UI, not hidden
         hosts.append({
             "name": name,
             "label": str(e.get("label") or name)[:60],
@@ -1898,6 +1965,7 @@ def parse_hosts_registry(raw, local_name=None):
             "provider": str(e.get("provider") or "")[:60],
             "role": str(e.get("role") or "")[:80],
             "flag": str(e.get("flag") or "")[:8],
+            "stale_after_s": _stale_after_s(e),
             "local": is_local})
         if len(hosts) >= 16:
             break
@@ -1907,6 +1975,7 @@ def parse_hosts_registry(raw, local_name=None):
                          "metrics_url": None, "key_file": None,
                          "disk_paths": [], "aliases": [], "city": "",
                          "provider": "", "role": "", "flag": "",
+                         "stale_after_s": HOST_STALE_AFTER_S,
                          "local": True})
     hosts.sort(key=lambda h: not h["local"])  # local first, rest as listed
     return hosts
@@ -2052,6 +2121,7 @@ def refresh_remote_hosts(hosts, block=True):
             with _host_lock:
                 _host_cache[h["name"]] = {"t": time.time(),
                                           "resources": res, "error": None}
+                _host_seen_since.pop(h["name"], None)  # agent live again
         except Exception as e:
             code = getattr(e, "code", None)
             err = f"http_{code}" if code else type(e).__name__
@@ -2176,16 +2246,67 @@ def host_series(c, now, span_s=6 * 3600):
     return out
 
 
+def _retired_host_names():
+    """Names+aliases of `"active": false` registry entries. Retired
+    hosts are removed, so even a still-online registration under a
+    retired name/alias must not resurrect the host as 'unregistered'."""
+    if not HOSTS_FILE:
+        return set()
+    try:
+        raw = json.loads(read(HOSTS_FILE))
+    except Exception:
+        return set()
+    entries = raw.get("hosts") if isinstance(raw, dict) else raw
+    out = set()
+    for e in entries or []:
+        if isinstance(e, dict) and (e.get("active") is False
+                                    or e.get("enabled") is False):
+            name = str(e.get("name") or "").strip().lower()
+            if name:
+                out.add(name)
+            out.update(str(a).strip().lower()
+                       for a in (e.get("aliases") or []) if str(a).strip())
+    return out
+
+
+def _prune_host_state(c, name):
+    """Remove a gone host from every data source: poll cache, sample
+    history. `_host_seen_since` is kept as a tombstone so a dead host
+    does not flap back in on the next poll; it is cleared when the
+    agent answers again or the entry leaves the config."""
+    with _host_lock:
+        _host_cache.pop(name, None)
+    _host_sample_last.pop(name, None)
+    try:
+        c.execute("DELETE FROM host_samples WHERE host=?", (name,))
+        c.commit()
+    except Exception:
+        pass
+
+
 def hosts_payload(c, live=None, snap=None, local_metrics=None,
                   block_remote=False):
-    """Hub aggregation: every registry host (plus any fleet host not
-    yet in the registry, so nobody is invisible) in identical form —
+    """Hub aggregation, ACTIVE hosts only, in identical form —
     resources, registrations with their current job, queue that can
-    land there. Live GitHub data when given, else the persisted fleet
-    snapshot + webhook queue. No metrics_url/key_file ever leaves."""
+    land there. A host is present exactly while it is live: the local
+    host, a registry host whose agent answered within `stale_after_s`
+    (or which has an online registration), or an unregistered fleet
+    host with an online registration. Gone hosts are pruned from the
+    payload, cache and sample history — not hidden in the UI. Live
+    GitHub data when given, else the persisted fleet snapshot +
+    webhook queue. No metrics_url/key_file ever leaves."""
     now = time.time()
     cfg, reg_err = load_hosts()
     refresh_remote_hosts(cfg, block=block_remote)
+    retired = _retired_host_names()
+    cfg_names = {h["name"] for h in cfg}
+    # Entries removed from the config (or retired) leave no state.
+    for name in list(_host_cache) + list(_host_seen_since):
+        if name not in cfg_names:
+            _prune_host_state(c, name)
+            _host_seen_since.pop(name, None)
+    for name in retired - cfg_names:
+        _prune_host_state(c, name)
     if live is not None:
         fleet = live.get("fleet") or []
         currents = live.get("currents") or \
@@ -2231,31 +2352,35 @@ def hosts_payload(c, live=None, snap=None, local_metrics=None,
                               else None})
         queue.append(item)
     regs_by_host = {}
-    for r in fleet:
-        regs_by_host.setdefault(canonical(_reg_host(r)), []).append(r)
+    for r in active_fleet(fleet):  # offline registrations pruned
+        hname = canonical(_reg_host(r))
+        if hname not in retired:
+            regs_by_host.setdefault(hname, []).append(r)
     names = [h["name"] for h in cfg]
     for hname in sorted(regs_by_host):
+        # Unregistered fleet host: present only while a registration
+        # is online (guaranteed by active_fleet); a dead server whose
+        # registrations GitHub still lists never appears.
         if hname and hname not in names:
             cfg.append({"name": hname, "label": hname,
                         "metrics_url": None, "key_file": None,
                         "disk_paths": [], "aliases": [], "local": False,
+                        "stale_after_s": HOST_STALE_AFTER_S,
                         "unregistered": True})
             names.append(hname)
-    hosts = []
+    hosts, pruned = [], 0
     for h in cfg:
         regs = []
         online = busy = idle = 0
         for r in sorted(regs_by_host.get(h["name"], []),
                         key=lambda x: x.get("name") or ""):
-            is_on = r.get("status") == "online"
-            is_busy = bool(is_on and r.get("busy"))
-            online += is_on; busy += is_busy; idle += is_on and not is_busy
+            is_busy = bool(r.get("busy"))
+            online += 1; busy += is_busy; idle += not is_busy
             regs.append({
                 "name": r.get("name"), "repo": r.get("repo"),
                 "status": r.get("status"), "busy": bool(r.get("busy")),
                 "labels": r.get("labels") or [],
-                "state": "busy" if is_busy else
-                         "idle" if is_on else "offline",
+                "state": "busy" if is_busy else "idle",
                 "current_job": jobs_by_runner.get(r.get("name"))})
         # A current job whose registration is not in the fleet read
         # still shows under its host (who is working on what).
@@ -2279,6 +2404,28 @@ def hosts_payload(c, live=None, snap=None, local_metrics=None,
         else:
             res, agent = None, {"online": bool(online), "stale": False,
                                 "age_s": None, "error": "no_agent"}
+        # Active-only gate. Live = local, an online registration, or
+        # an agent success within stale_after_s. A never-yet-seen
+        # registry host gets the same window from first sighting
+        # (hub restart / just-added entry) to prove itself, then it
+        # is pruned until its agent actually answers.
+        if not h["local"] and not online:
+            stale_after = h.get("stale_after_s") or HOST_STALE_AFTER_S
+            cached_t = _host_cache.get(h["name"], {}).get("t") or 0
+            if cached_t and now - cached_t <= stale_after:
+                _host_seen_since.pop(h["name"], None)
+            elif h.get("metrics_url") and not cached_t and \
+                    now - _host_seen_since.setdefault(h["name"], now) \
+                    <= stale_after:
+                pass  # grace: first poll may still be in flight
+            else:
+                # Tombstone from last success (or first sighting) so
+                # the next poll does not restart the grace window.
+                _host_seen_since.setdefault(
+                    h["name"], cached_t or now)
+                _prune_host_state(c, h["name"])
+                pruned += 1
+                continue
         hosts.append({
             "name": h["name"], "label": h["label"], "local": h["local"],
             "city": h.get("city", ""), "provider": h.get("provider", ""),
@@ -2298,6 +2445,11 @@ def hosts_payload(c, live=None, snap=None, local_metrics=None,
             "queue_eligible": [q for q in queue
                                if q["eligible_hosts"] and
                                h["name"] in q["eligible_hosts"]]})
+    kept = {h["name"] for h in hosts}
+    for q in queue:  # eligibility only ever names active hosts
+        if q["eligible_hosts"] is not None:
+            q["eligible_hosts"] = [n for n in q["eligible_hosts"]
+                                   if n in kept]
     summary = {"hosts": len(hosts),
                "online_hosts": sum(1 for h in hosts if h["online"]),
                "busy_hosts": sum(1 for h in hosts
@@ -2306,10 +2458,13 @@ def hosts_payload(c, live=None, snap=None, local_metrics=None,
                                  and not h["registrations_busy"]),
                "registrations": sum(len(h["registrations"])
                                     for h in hosts),
+               "pruned_hosts": pruned,
                "queue_depth": len(queue)}
     record_host_samples(c, hosts, now)
+    series = {n: pts for n, pts in host_series(c, now).items()
+              if n in kept}
     return {"ts": int(now), "hosts": hosts, "queue": queue,
-            "series": host_series(c, now),
+            "series": series,
             "summary": summary, "registry_error": reg_err,
             "cache_ttl_s": HOST_CACHE_S}
 
@@ -2688,13 +2843,14 @@ def derive_state(me, fleet, running, effective):
 
 def derive_fleet_state(fleet):
     """Whole-fleet state: busy if any online host is busy, idle if any
-    host is online, offline if registrations exist but none online."""
+    host is online, offline if registrations exist but none online
+    (fleet_hosts itself only ever contains active hosts)."""
     hosts = fleet_hosts(fleet)
     if any(g["busy"] for g in hosts):
         return "busy"
-    if any(g["online"] for g in hosts):
+    if hosts:
         return "idle"
-    return "offline" if hosts else "unknown"
+    return "offline" if fleet else "unknown"
 
 
 def github_live(running, extra_repos=None):
@@ -2891,12 +3047,15 @@ def github_live(running, extra_repos=None):
         except Exception:
             pass
     out["gh_caches"] = caches
-    out["fleet"] = sorted(fleet.values(),
+    # Active-only at the source: offline registrations (dead servers
+    # GitHub still lists) never enter the payload/snapshot/UI.
+    # fleet_state is derived pre-prune so "all offline" stays honest.
+    out["fleet_state"] = derive_fleet_state(list(fleet.values()))
+    out["fleet"] = sorted(active_fleet(list(fleet.values())),
                           key=lambda r: (not r["is_this"], r["name"] or ""))
     out["fleet_hosts"] = fleet_hosts(out["fleet"], effective_runner_name())
     out["fleet_summary"] = fleet_summary(out["fleet"],
                                          effective_runner_name())
-    out["fleet_state"] = derive_fleet_state(out["fleet"])
     try:
         rel = _gh("/repos/actions/runner/releases/latest", token)
         latest = (rel.get("tag_name") or "").lstrip("v")
