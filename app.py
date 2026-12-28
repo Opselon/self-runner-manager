@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qs
 
-APP_VERSION = "22.1.0"
+APP_VERSION = "22.2.0"
 
 # Configuration via environment (see config.example.env). No secrets in code:
 # the GitHub token is read from TOKEN_FILE (mode 600) at runtime only.
@@ -1894,6 +1894,10 @@ def parse_hosts_registry(raw, local_name=None):
             "disk_paths": _norm_disk_paths(e.get("disk_paths")),
             "aliases": [str(a).strip().lower() for a in
                         (e.get("aliases") or []) if str(a).strip()],
+            "city": str(e.get("city") or "")[:60],
+            "provider": str(e.get("provider") or "")[:60],
+            "role": str(e.get("role") or "")[:80],
+            "flag": str(e.get("flag") or "")[:8],
             "local": is_local})
         if len(hosts) >= 16:
             break
@@ -1901,7 +1905,9 @@ def parse_hosts_registry(raw, local_name=None):
         hosts.insert(0, {"name": local_name,
                          "label": HOST_LABEL or local_name,
                          "metrics_url": None, "key_file": None,
-                         "disk_paths": [], "aliases": [], "local": True})
+                         "disk_paths": [], "aliases": [], "city": "",
+                         "provider": "", "role": "", "flag": "",
+                         "local": True})
     hosts.sort(key=lambda h: not h["local"])  # local first, rest as listed
     return hosts
 
@@ -2110,7 +2116,64 @@ def _compact_job(it, med, fallback, now):
             "host": it.get("host") or (host_of(it["runner_name"])
                                        if it.get("runner_name") else None),
             "elapsed_min": elapsed, "eta_finish_min": eta,
+            "median_min": it.get("median_min") or
+            med.get(it.get("workflow"), fallback),
+            "labels": it.get("labels") or [],
+            "queued_at": it.get("queued_at"),
+            "started_at": start_ts,
             "steps": steps, "progress_pct": progress}
+
+
+_host_sample_last = {}
+
+def record_host_samples(c, hosts, now):
+    """Persist per-host resource samples (throttled 60s/host) so the
+    correlation chart uses real history, never mock data."""
+    try:
+        c.execute("CREATE TABLE IF NOT EXISTS host_samples("
+                  "ts INTEGER, host TEXT, cpu REAL, ram REAL, "
+                  "load1 REAL, queue INTEGER)")
+        for h in hosts:
+            r = h.get("resources")
+            if not r or now - _host_sample_last.get(h["name"], 0) < 60:
+                continue
+            _host_sample_last[h["name"]] = now
+            c.execute("INSERT INTO host_samples VALUES(?,?,?,?,?,?)",
+                      (int(now), h["name"], r.get("cpu_pct"),
+                       r.get("ram_pct"),
+                       (r.get("load") or [None])[0],
+                       len(h.get("queue_eligible") or [])))
+        c.execute("DELETE FROM host_samples WHERE ts < ?",
+                  (int(now) - 7 * 86400,))
+        c.commit()
+    except Exception:
+        pass
+
+def host_series(c, now, span_s=6 * 3600):
+    """Downsampled per-host series (5-min buckets) for correlation."""
+    out = {}
+    try:
+        rows = c.execute(
+            "SELECT ts,host,cpu,ram,load1,queue FROM host_samples "
+            "WHERE ts>? ORDER BY ts", (int(now) - span_s,)).fetchall()
+    except Exception:
+        return out
+    for ts, host, cpu, ram, load1, queue in rows:
+        b = int(ts) // 300 * 300
+        pts = out.setdefault(host, {})
+        p = pts.setdefault(b, {"ts": b, "cpu": [], "ram": [],
+                               "load": [], "queue": []})
+        for k, v in (("cpu", cpu), ("ram", ram), ("load", load1),
+                     ("queue", queue)):
+            if v is not None:
+                p[k].append(v)
+    for host, pts in out.items():
+        out[host] = [{"ts": p["ts"],
+                      **{k: round(sum(p[k]) / len(p[k]), 1)
+                         if p[k] else None
+                         for k in ("cpu", "ram", "load", "queue")}}
+                     for _b, p in sorted(pts.items())]
+    return out
 
 
 def hosts_payload(c, live=None, snap=None, local_metrics=None,
@@ -2218,6 +2281,8 @@ def hosts_payload(c, live=None, snap=None, local_metrics=None,
                                 "age_s": None, "error": "no_agent"}
         hosts.append({
             "name": h["name"], "label": h["label"], "local": h["local"],
+            "city": h.get("city", ""), "provider": h.get("provider", ""),
+            "role": h.get("role", ""), "flag": h.get("flag", ""),
             "unregistered": bool(h.get("unregistered")),
             "online": agent["online"] or bool(online),
             "agent_online": agent["online"], "stale": agent["stale"],
@@ -2242,7 +2307,9 @@ def hosts_payload(c, live=None, snap=None, local_metrics=None,
                "registrations": sum(len(h["registrations"])
                                     for h in hosts),
                "queue_depth": len(queue)}
+    record_host_samples(c, hosts, now)
     return {"ts": int(now), "hosts": hosts, "queue": queue,
+            "series": host_series(c, now),
             "summary": summary, "registry_error": reg_err,
             "cache_ttl_s": HOST_CACHE_S}
 

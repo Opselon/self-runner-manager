@@ -363,5 +363,21 @@ window.I18N=window.I18N||{};window.I18N.en={
  "k333": "idle",
  "k334": "busy",
  "k335": "online",
- "k336": "progress"
+ "k336": "progress",
+ "k337": "Host correlation — CPU over time",
+ "k338": "correlation",
+ "k339": "Horizon — capacity & what happens next",
+ "k340": "queued jobs",
+ "k341": "free slots now",
+ "k342": "queue clears in ~",
+ "k343": "min at current pace",
+ "k344": "Details",
+ "k345": "queued",
+ "k346": "started",
+ "k347": "median",
+ "k348": "labels",
+ "k349": "waiting for host samples — chart fills from real history",
+ "k350": "When both lines rise together, load is fleet-wide; when only one rises, that host is the bottleneck. Correlation near +1 = move together, near 0 = independent, negative = load shifting between hosts.",
+ "k351": "Deploy runs on Geneva only; CI runs on both hosts.",
+ "k352": "no queue — next job starts immediately on a free slot"
 };
