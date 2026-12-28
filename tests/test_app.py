@@ -725,6 +725,7 @@ class TestMultiHost(unittest.TestCase):
         app.HOST_NAME = "geneva"; app.HOST_LABEL = "Geneva"
         app.DB = os.path.join(self.tmp, "t.db"); app._db_ready = False
         app._host_cache.clear(); app._host_refreshing.clear()
+        app._host_seen_since.clear(); app._host_sample_last.clear()
         app._agent_metrics_cache.clear()
         self.c = app.db()
 
@@ -733,6 +734,7 @@ class TestMultiHost(unittest.TestCase):
         (app.HOSTS_FILE, app.HOST_NAME, app.HOST_LABEL,
          app._host_fetch, app.DB, app._db_ready) = self._old
         app._host_cache.clear(); app._host_refreshing.clear()
+        app._host_seen_since.clear(); app._host_sample_last.clear()
         app._agent_metrics_cache.clear()
 
     def _registry(self, hosts):
@@ -943,3 +945,193 @@ class TestMultiHost(unittest.TestCase):
         hosts, err = app.load_hosts()
         self.assertEqual([x["name"] for x in hosts], ["geneva"])
         self.assertIsNotNone(err)
+
+    # --- active-only: gone servers are pruned, not hidden -----------
+
+    def _live_with_dead(self):
+        live = self._live()
+        live["fleet"] = live["fleet"] + [
+            {"name": "germany-runner", "repo": "o/nse",
+             "status": "offline", "busy": False,
+             "labels": ["self-hosted", "linux"]},
+            {"name": "nexus-isolated-temp", "repo": "o/nse",
+             "status": "offline", "busy": False,
+             "labels": ["self-hosted"]},
+            {"name": "geneva-runner-old", "repo": "o/nse",
+             "status": "offline", "busy": False,
+             "labels": ["self-hosted", "geneva"]}]
+        return live
+
+    def test_offline_hosts_and_registrations_pruned_everywhere(self):
+        self._registry([
+            {"name": "geneva", "label": "Geneva"},
+            {"name": "hetzner", "label": "Hetzner",
+             "metrics_url": "http://10.0.0.2:18080/api/v1/host-metrics"}])
+        app._host_fetch = lambda host: app.host_metrics(
+            self.c, [], m=_fake_metrics())["resources"]
+        live = self._live_with_dead()
+        out = app.hosts_payload(self.c, live=live,
+                                local_metrics=_fake_metrics(),
+                                block_remote=True)
+        # Exactly the live servers; dead hosts absent from the API.
+        self.assertEqual([h["name"] for h in out["hosts"]],
+                         ["geneva", "hetzner"])
+        self.assertEqual(out["summary"]["hosts"], 2)
+        self.assertEqual(out["summary"]["registrations"], 5)
+        geneva = out["hosts"][0]
+        self.assertNotIn("geneva-runner-old",
+                         [r["name"] for r in geneva["registrations"]])
+        import json as _json
+        blob = _json.dumps(out)
+        self.assertNotIn("germany", blob)
+        self.assertNotIn("nexus-isolated-temp", blob)
+        # Fleet grouping/summary pruned at the source too.
+        fh = app.fleet_hosts(live["fleet"], "geneva-runner-leadgen")
+        self.assertEqual([g["host"] for g in fh], ["geneva", "hetzner"])
+        fs = app.fleet_summary(live["fleet"], "geneva-runner-leadgen")
+        self.assertEqual((fs["hosts"], fs["online_hosts"],
+                          fs["registrations"],
+                          fs["online_registrations"]), (2, 2, 5, 5))
+        self.assertEqual(fs["host_names"], ["geneva", "hetzner"])
+        # Persisted snapshot holds no dead registrations.
+        snap = app.persist_fleet_snapshot(
+            self.c, {"source": "github", "fleet": live["fleet"],
+                     "runner_name": "geneva-runner-leadgen"})
+        self.assertEqual([r["name"] for r in snap["fleet"]],
+                         [r["name"] for r in _fleet()])
+        self.assertEqual(snap["summary"]["host_names"],
+                         ["geneva", "hetzner"])
+
+    def test_old_snapshot_pruned_and_rewritten_on_load(self):
+        import json as _json
+        old = {"ts": 1, "fleet": self._live_with_dead()["fleet"],
+               "summary": {"hosts": 4}, "hosts": []}
+        self.c.execute(
+            "INSERT OR REPLACE INTO kv VALUES('fleet_snapshot',?)",
+            (_json.dumps(old),))
+        self.c.commit()
+        snap = app.load_fleet_snapshot(self.c)
+        self.assertEqual([r["name"] for r in snap["fleet"]],
+                         [r["name"] for r in _fleet()])
+        self.assertEqual(snap["summary"]["host_names"],
+                         ["geneva", "hetzner"])
+        # The DB row itself was rewritten pruned (data source clean).
+        row = self.c.execute(
+            "SELECT v FROM kv WHERE k='fleet_snapshot'").fetchone()
+        self.assertNotIn("germany", row[0])
+        self.assertNotIn("nexus-isolated-temp", row[0])
+
+    def test_active_false_removes_host_from_registry(self):
+        hosts = app.parse_hosts_registry({"hosts": [
+            {"name": "geneva", "label": "Geneva"},
+            {"name": "germany", "active": False,
+             "metrics_url": "http://10.0.0.9:18080/api/v1/host-metrics"},
+            {"name": "oldbox", "enabled": False,
+             "metrics_url": "http://10.0.0.10:18080/api/v1/host-metrics"},
+            {"name": "hetzner", "active": True, "stale_after_s": 5,
+             "metrics_url": "http://10.0.0.2:18080/api/v1/host-metrics"},
+        ]}, local_name="geneva")
+        self.assertEqual([h["name"] for h in hosts],
+                         ["geneva", "hetzner"])
+        self.assertEqual(hosts[1]["stale_after_s"], 30.0)  # clamped
+        # Retired host is never polled and cannot resurrect via a
+        # still-online registration under its name.
+        self._registry([
+            {"name": "geneva", "label": "Geneva"},
+            {"name": "germany", "active": False,
+             "metrics_url": "http://10.0.0.9:18080/api/v1/host-metrics"}])
+        polled = []
+        app._host_fetch = lambda host: polled.append(host["name"]) or \
+            app.host_metrics(self.c, [], m=_fake_metrics())["resources"]
+        live = self._live()
+        live["fleet"] = live["fleet"] + [
+            {"name": "germany-runner", "repo": "o/nse",
+             "status": "online", "busy": False, "labels": ["self-hosted"]}]
+        out = app.hosts_payload(self.c, live=live,
+                                local_metrics=_fake_metrics(),
+                                block_remote=True)
+        self.assertNotIn("germany", [h["name"] for h in out["hosts"]])
+        self.assertNotIn("germany", polled)
+
+    def test_dead_registry_host_pruned_then_reappears_when_live(self):
+        import time as _t
+        self._registry([
+            {"name": "geneva", "label": "Geneva"},
+            {"name": "hetzner", "label": "Hetzner", "stale_after_s": 60,
+             "metrics_url": "http://10.0.0.2:18080/api/v1/host-metrics"}])
+        # No hetzner registrations; agent last answered 1h ago.
+        live = {"fleet": _fleet()[:3], "currents": [], "queued": []}
+        good = app.host_metrics(self.c, [], m=_fake_metrics())["resources"]
+        app._host_cache["hetzner"] = {
+            "t": _t.time() - 3600, "resources": good, "error": "TimeoutError",
+            "error_t": _t.time()}
+        self.c.execute("CREATE TABLE IF NOT EXISTS host_samples("
+                       "ts INTEGER, host TEXT, cpu REAL, ram REAL, "
+                       "load1 REAL, queue INTEGER)")
+        self.c.execute("INSERT INTO host_samples VALUES(?,?,?,?,?,?)",
+                       (int(_t.time()), "hetzner", 1, 1, 1, 0))
+        self.c.commit()
+        def boom(host):
+            raise TimeoutError("gone")
+        app._host_fetch = boom
+        out = app.hosts_payload(self.c, live=live,
+                                local_metrics=_fake_metrics(),
+                                block_remote=True)
+        self.assertEqual([h["name"] for h in out["hosts"]], ["geneva"])
+        self.assertEqual(out["summary"]["pruned_hosts"], 1)
+        self.assertNotIn("hetzner", app._host_cache)
+        self.assertNotIn("hetzner", out["series"])
+        self.assertEqual(self.c.execute(
+            "SELECT COUNT(*) FROM host_samples WHERE host='hetzner'"
+        ).fetchone()[0], 0)
+        # Next poll: still gone (no grace-window flap).
+        out = app.hosts_payload(self.c, live=live,
+                                local_metrics=_fake_metrics(),
+                                block_remote=True)
+        self.assertEqual([h["name"] for h in out["hosts"]], ["geneva"])
+        # Agent answers again -> host reappears by itself.
+        app._host_fetch = lambda host: good
+        out = app.hosts_payload(self.c, live=live,
+                                local_metrics=_fake_metrics(),
+                                block_remote=True)
+        self.assertEqual([h["name"] for h in out["hosts"]],
+                         ["geneva", "hetzner"])
+        self.assertTrue(out["hosts"][1]["agent_online"])
+
+    def test_never_seen_host_grace_then_pruned(self):
+        import time as _t
+        self._registry([
+            {"name": "geneva", "label": "Geneva"},
+            {"name": "frankfurt", "label": "Frankfurt",
+             "stale_after_s": 60,
+             "metrics_url": "http://10.0.0.3:18080/api/v1/host-metrics"}])
+        live = {"fleet": _fleet()[:3], "currents": [], "queued": []}
+        def boom(host):
+            raise TimeoutError("not up yet")
+        app._host_fetch = boom
+        # Just added / hub just restarted: grace window, card shown.
+        out = app.hosts_payload(self.c, live=live,
+                                local_metrics=_fake_metrics(),
+                                block_remote=True)
+        self.assertIn("frankfurt", [h["name"] for h in out["hosts"]])
+        # Agent never came up within stale_after_s: pruned.
+        app._host_seen_since["frankfurt"] = _t.time() - 3600
+        out = app.hosts_payload(self.c, live=live,
+                                local_metrics=_fake_metrics(),
+                                block_remote=True)
+        self.assertEqual([h["name"] for h in out["hosts"]], ["geneva"])
+
+    def test_unregistered_host_appears_and_disappears_with_fleet(self):
+        self._registry([{"name": "geneva", "label": "Geneva"}])
+        live = self._live()  # hetzner online, unregistered
+        out = app.hosts_payload(self.c, live=live,
+                                local_metrics=_fake_metrics())
+        self.assertEqual([h["name"] for h in out["hosts"]],
+                         ["geneva", "hetzner"])
+        # Its registrations go offline -> host gone from the API.
+        live["fleet"] = [dict(r, status="offline")
+                         if r["name"].startswith("hetzner") else r
+                         for r in live["fleet"]]
+        out = app.hosts_payload(self.c, live=live,
+                                local_metrics=_fake_metrics())
+        self.assertEqual([h["name"] for h in out["hosts"]], ["geneva"])

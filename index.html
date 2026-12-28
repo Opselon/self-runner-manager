@@ -647,7 +647,8 @@ function renderHosts(d){
         disks:[{label:'/',pct:m.disk_pct,used:m.disk_used,total:m.disk_total,avail:m.disk_avail}],
         rx_rate:m.rx_rate,tx_rate:m.tx_rate,rx_total:m.rx_total,tx_total:m.tx_total},
       registrations:[],current_jobs:[],queue_eligible:[]}]}
-  hosts=hosts.filter(h=>h.online||!h.unregistered);
+  // Active-only is enforced server-side (registry/API prune gone
+  // hosts); the UI renders exactly what the API returns, no hiding.
   el.innerHTML=hosts.map(h=>{
     const r=h.resources;
     const dot=h.state==='busy'?'🟠':h.online?'🟢':'🔴';
@@ -1180,7 +1181,7 @@ function render(d){
     ? d.health.alerts.map(al=>`<span class="alert ${al.severity}">${esc(tr('alert_'+al.code).replace('{v}',al.value??''))}</span>`).join('')
     : `<span class="alert ok">${tr('k245')}</span>`;
   const fh=d.live.fleet_hosts&&d.live.fleet_hosts.length?d.live.fleet_hosts:
-    Object.values((d.live.fleet||[]).reduce((acc,r)=>{const h=r.host||r.name;
+    Object.values((d.live.fleet||[]).filter(r=>r.status==='online').reduce((acc,r)=>{const h=r.host||r.name;
       (acc[h]=acc[h]||{host:h,registrations:[],online:0,busy:0,idle:0,is_this_host:false,repos:[]});
       acc[h].registrations.push(r);if(r.status==='online'){acc[h].online++;r.busy?acc[h].busy++:acc[h].idle++;}
       if(r.is_this)acc[h].is_this_host=true;if(r.repo&&!acc[h].repos.includes(r.repo))acc[h].repos.push(r.repo);return acc;},{}));
