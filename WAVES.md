@@ -60,3 +60,5 @@ MCP v3 · v18 performance (SWR status cache, persisted wake paint).
 | 42 | v10 release: migration guide, screenshots, announcement README |
 | 43 | Post-release: feedback fixes and performance budget enforcement |
 | 44 | Long-term: archive mode for retired runners (read-only history) |
+
+- v23 fleet: aggregate capacity (hosts*24 h/day), add-node onboarding, MCP fleet/capacity, fleet UI search/filter/sort.
