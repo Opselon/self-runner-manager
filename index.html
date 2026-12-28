@@ -146,6 +146,9 @@ img,canvas,svg{max-width:100%}
 .btn,select,input[type=search]{min-height:40px;display:inline-flex;align-items:center;justify-content:center}
 #mnav{display:none}
 @media(max-width:820px){
+ header>div:last-child{flex-wrap:wrap!important;overflow-x:visible}
+ h1{font-size:17px;overflow-wrap:anywhere}
+ .sub{overflow-wrap:anywhere}
  body{padding:14px 12px calc(86px + env(safe-area-inset-bottom))}
  header{flex-direction:column;align-items:stretch;gap:10px}
  h1{font-size:20px;flex-wrap:wrap}
@@ -644,6 +647,7 @@ function renderHosts(d){
         disks:[{label:'/',pct:m.disk_pct,used:m.disk_used,total:m.disk_total,avail:m.disk_avail}],
         rx_rate:m.rx_rate,tx_rate:m.tx_rate,rx_total:m.rx_total,tx_total:m.tx_total},
       registrations:[],current_jobs:[],queue_eligible:[]}]}
+  hosts=hosts.filter(h=>h.online||!h.unregistered);
   el.innerHTML=hosts.map(h=>{
     const r=h.resources;
     const dot=h.state==='busy'?'🟠':h.online?'🟢':'🔴';
@@ -701,6 +705,9 @@ function renderCorrelation(d,hosts){
  ctx.strokeStyle=getComputedStyle(document.documentElement).getPropertyValue('--line');
  [0,25,50,75,100].forEach(v=>{const y=H-18-(H-36)*v/100;ctx.beginPath();ctx.moveTo(34,y);ctx.lineTo(W-6,y);ctx.stroke();
    ctx.fillStyle=getComputedStyle(document.documentElement).getPropertyValue('--mut');ctx.font='10px Tahoma';ctx.fillText(v+'%',2,y+3)});
+ ctx.fillStyle=getComputedStyle(document.documentElement).getPropertyValue('--mut');ctx.font='10px Tahoma';
+ [t0,(t0+t1)/2,t1].forEach(t=>{const x=34+(W-40)*(t-t0)/(t1-t0);
+   ctx.fillText(new Date(t*1000).toLocaleTimeString(LOCALE,{timeZone:'Asia/Tehran',hour:'2-digit',minute:'2-digit',hour12:false}),Math.min(x,W-42),H-4)});
  names.forEach((n,i)=>{ctx.strokeStyle=HOST_COLORS[i%6];ctx.lineWidth=2;ctx.beginPath();
    let started=false;
    series[n].forEach(p=>{if(p.cpu==null)return;const x=34+(W-40)*(p.ts-t0)/(t1-t0),y=H-18-(H-36)*Math.min(100,p.cpu)/100;
