@@ -108,6 +108,22 @@ TOOLS = [
                     "idle, current job per registration (repo/PR/"
                     "workflow/elapsed/ETA), queue eligible per host.",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "runner_fleet",
+     "description": "Fleet aggregate across ACTIVE hosts only "
+                    "(unavailable hosts excluded): capacity_hours_24h "
+                    "= active_hosts*24, summed cores/RAM/swap/disk, "
+                    "weighted CPU/RAM/disk %, busy/idle hosts and "
+                    "registrations, queue depth/drain slots, plus "
+                    "per-host breakdown. Optional host=<name> narrows "
+                    "to one host.",
+     "inputSchema": {"type": "object", "properties": {
+         "host": {"type": "string"}}}},
+    {"name": "runner_capacity",
+     "description": "Capacity only: active hosts, capacity hours/day "
+                    "(hosts*24), core-hours/day, idle registrations "
+                    "(drain slots), queue depth. Use before queueing "
+                    "work to size parallelism.",
+     "inputSchema": {"type": "object", "properties": {}}},
     {"name": "runner_health",
      "description": "Health view: same payload as runner_status, for "
                     "liveness checks before queueing work.",
@@ -129,6 +145,8 @@ RESOURCES = [
     {"uri": "runner://disk", "name": "Disk inventory",
      "mimeType": "application/json"},
     {"uri": "runner://hosts", "name": "Multi-host resources + jobs",
+     "mimeType": "application/json"},
+    {"uri": "runner://fleet", "name": "Fleet aggregate + hosts",
      "mimeType": "application/json"},
 ]
 PROMPTS = [
@@ -167,7 +185,8 @@ ROUTES = {"runner_status": "/api/v1/status",
           "runner_jobs": "/api/v1/jobs",
           "runner_workflows": "/api/v1/workflows",
           "runner_scale_to_zero": "/api/v1/scale-to-zero",
-          "runner_hosts": "/api/v1/hosts"}
+          "runner_hosts": "/api/v1/hosts",
+          "runner_fleet": "/api/v1/fleet"}
 
 
 def fetch(path):
@@ -198,6 +217,18 @@ def call_tool(name, args):
         qs = "&".join(f"{k}={urllib.request.quote(str(v), safe='')}"
                       for k, v in args.items() if v not in (None, ""))
         return fetch(ROUTES[name] + ("?" + qs if qs else ""))
+    if name == "runner_fleet" and (args or {}).get("host"):
+        return fetch("/api/v1/fleet?host=" +
+                     urllib.request.quote(str(args["host"]), safe=""))
+    if name == "runner_capacity":
+        data = fetch("/api/v1/fleet")
+        agg = data.get("aggregate") or {}
+        return {"ts": data.get("ts"),
+                **{k: agg.get(k) for k in (
+                    "active_hosts", "capacity_hours_24h",
+                    "capacity_core_hours_24h", "cpu_cores_total",
+                    "idle_registrations", "busy_registrations",
+                    "queue_depth", "drain_slots", "host_names")}}
     if name.startswith("debug_"):
         return fetch("/api/v1/debug/" + name[6:])
     if name in ROUTES:
@@ -214,7 +245,7 @@ def handle(req):
                   "capabilities": {"tools": {}, "resources": {},
                                    "prompts": {}},
                   "serverInfo": {"name": "self-runner-manager",
-                                 "version": "7.0.0"}}
+                                 "version": "8.0.0"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":
@@ -244,7 +275,8 @@ def handle(req):
                 "runner://queue": "runner_queue",
                 "runner://analysis": "runner_analysis",
                 "runner://disk": "runner_disk",
-                "runner://hosts": "runner_hosts"}.get(uri)
+                "runner://hosts": "runner_hosts",
+                "runner://fleet": "runner_fleet"}.get(uri)
         if not tool:
             return {"jsonrpc": "2.0", "id": rid, "error": {
                 "code": -32602, "message": f"unknown resource {uri}"}}
